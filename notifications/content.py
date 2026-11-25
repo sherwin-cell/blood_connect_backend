@@ -161,10 +161,37 @@ def offer_approved(offer: dict) -> tuple[str, str]:
 
 
 def offer_rejected(offer: dict) -> tuple[str, str]:
+    reason = str(offer.get("rejectionReason") or "").strip().lower()
+    if reason == "request_cancelled":
+        # PRC approved the requester's cancellation (X2) and closed the offer.
+        if offer.get("approvedAt") or offer.get("donorCode"):
+            return (
+                "Request cancelled",
+                f"Your PRC-confirmed donation for this {_blood(offer)} request is no longer needed because "
+                "the request was cancelled. You don't need to go to PRC for it. Thank you.",
+            )
+        return (
+            "Request cancelled",
+            f"The {_blood(offer)} request you offered to help with was cancelled. Thank you for offering.",
+        )
     return (
         "Offer not selected",
         "Thank you for offering. PRC did not need your donation for this request.",
     )
+
+
+def request_cancellation_approved(request: dict) -> tuple[str, str]:
+    return (
+        "Cancellation approved",
+        f"PRC approved cancelling your {_blood(request)} request.",
+    )
+
+
+def request_cancellation_declined(request: dict) -> tuple[str, str]:
+    current = request.get("cancellationRequest") if isinstance(request.get("cancellationRequest"), dict) else {}
+    note = _excerpt(current.get("decisionNote") or "")
+    message = f"PRC kept your {_blood(request)} request open."
+    return ("Request kept open", f"{message} {note}" if note else f"{message} Open the app for details.")
 
 
 def offer_donated(offer: dict) -> tuple[str, str]:

@@ -70,6 +70,9 @@ class NotificationType:
     REQUEST_REJECTED = "request_rejected"
     REQUEST_FULFILLED = "request_fulfilled"
     REQUEST_EXPIRED = "request_expired"  # set by jobs/request_expiration.py
+    # The requester's cancellation request after PRC committed blood (X2).
+    REQUEST_CANCELLATION_APPROVED = "request_cancellation_approved"
+    REQUEST_CANCELLATION_DECLINED = "request_cancellation_declined"
     REQUEST_OPEN = "request_open"  # to matching donors
     REQUEST_CLOSED_FOR_DONOR = "request_closed_for_donor"
     # PRC reserved units from its own blood bank (POST /api/admin/requests/{id}/prc-stock).

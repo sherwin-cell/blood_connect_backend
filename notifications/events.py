@@ -40,6 +40,7 @@ class Kind:
     REQUEST_FULFILLED = "request_fulfilled"
     REQUEST_CANCELLED = "request_cancelled"
     REQUEST_EXPIRED = "request_expired"
+    REQUEST_CANCELLATION_DECLINED = "request_cancellation_declined"
     OFFER_CREATED = "offer_created"
     OFFER_APPROVED = "offer_approved"
     OFFER_REJECTED = "offer_rejected"
@@ -158,6 +159,49 @@ _REQUEST_TRANSITIONS = {
 
 
 def _detect_request(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
+    return _detect_request_status(ids, before, after) + _detect_cancellation_declined(ids, before, after)
+
+
+def _cancellation_request(data: Optional[dict]) -> dict:
+    value = (data or {}).get("cancellationRequest")
+    return value if isinstance(value, dict) else {}
+
+
+def _cancellation_decisions(data: Optional[dict]) -> int:
+    history = (data or {}).get("cancellationHistory")
+    return len(history) if isinstance(history, list) else 0
+
+
+def _detect_cancellation_declined(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
+    """PRC kept the request open after the requester asked to cancel (X2).
+
+    Approval needs no event here: the request becomes cancelled
+    (REQUEST_CANCELLED). Each decision adds one cancellationHistory entry, so
+    the history length identifies this decision (the requester may ask again
+    after a decline).
+    """
+    current = _cancellation_request(after)
+    if norm(current.get("status")) != "declined":
+        return []
+    decisions = _cancellation_decisions(after)
+    if (
+        before is not None
+        and norm(_cancellation_request(before).get("status")) == "declined"
+        and _cancellation_decisions(before) == decisions
+    ):
+        return []  # unrelated edit after the decline
+    return [
+        Intent(
+            kind=Kind.REQUEST_CANCELLATION_DECLINED,
+            key=f"{ids['requestId']}_{decisions}",
+            occurred_at=first_time(current, "decidedAt") or first_time(after, "updatedAt"),
+            data=after,
+            ids=ids,
+        )
+    ]
+
+
+def _detect_request_status(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
     request_id = ids["requestId"]
     status = norm(after.get("status")) or RequestStatus.PENDING
     previous = norm(before.get("status")) if before else ""

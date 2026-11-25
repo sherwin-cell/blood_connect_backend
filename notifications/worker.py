@@ -48,6 +48,17 @@ from prc_stock.model import covered_by_prc_stock
 
 log = logging.getLogger(__name__)
 
+# offers/{id}.rejectionReason when an offer closes because its request was
+# cancelled (same value as the admin portal's OfferClosedReason).
+OFFER_CLOSED_BY_CANCELLATION = "request_cancelled"
+# offers/{id}.rejectedBy when the backend (not a PRC admin) closed the offer.
+SYSTEM_ACTOR = "system"
+
+
+def _norm(value) -> str:
+    return str(value or "").strip().lower()
+
+
 # chats/{id}.type of the retired requester-donor chats (match_{req}_{offer}).
 DONOR_MATCH_CHAT = "donor_match"
 
@@ -350,6 +361,7 @@ class NotificationWorker:
             Kind.REQUEST_FULFILLED: self._request_closed,
             Kind.REQUEST_CANCELLED: self._request_closed,
             Kind.REQUEST_EXPIRED: self._request_closed,
+            Kind.REQUEST_CANCELLATION_DECLINED: self._request_cancellation_declined,
             Kind.OFFER_CREATED: self._offer_created,
             Kind.OFFER_APPROVED: self._offer_approved,
             Kind.OFFER_REJECTED: self._offer_rejected,
@@ -426,6 +438,17 @@ class NotificationWorker:
         except Exception:
             log.exception("Could not record notified donor count for %s", request_id)
 
+    def _cancellation_approved_by_prc(self, request: dict) -> bool:
+        current = request.get("cancellationRequest")
+        approved = isinstance(current, dict) and str(current.get("status", "")).strip().lower() == "approved"
+        cancelled_by = request.get("cancelledBy")
+        return approved and bool(cancelled_by) and cancelled_by != self._requester_id(request)
+
+    def _request_cancellation_declined(self, intent: Intent) -> None:
+        self._notify(self._requester_id(intent.data), T.REQUEST_CANCELLATION_DECLINED, intent,
+                     content.request_cancellation_declined(intent.data), Route.ACTIVITY,
+                     requestId=intent.ids["requestId"])
+
     def _request_closed(self, intent: Intent) -> None:
         request_id = intent.ids["requestId"]
         status = {
@@ -433,7 +456,12 @@ class NotificationWorker:
             Kind.REQUEST_EXPIRED: RequestStatus.EXPIRED,
         }.get(intent.kind, RequestStatus.CANCELLED)
 
-        # The requester cancelled it themselves, so they get no notice for that.
+        # A requester who cancelled directly gets no notice for that. When PRC
+        # approved their cancellation request (X2) they are told it is done.
+        if status == RequestStatus.CANCELLED and self._cancellation_approved_by_prc(intent.data):
+            self._notify(self._requester_id(intent.data), T.REQUEST_CANCELLATION_APPROVED, intent,
+                         content.request_cancellation_approved(intent.data), Route.ACTIVITY,
+                         requestId=request_id)
         if status == RequestStatus.FULFILLED:
             self._notify(self._requester_id(intent.data), T.REQUEST_FULFILLED, intent,
                          content.request_fulfilled(intent.data), Route.ACTIVITY,
@@ -454,10 +482,57 @@ class NotificationWorker:
         # One notice per donor, keyed by how the request closed.
         closed = Intent(intent.kind, f"{status}_{intent.key}", intent.occurred_at)
         for offer in offers:
-            donor_id = (offer.to_dict() or {}).get("donorId")
+            data = offer.to_dict() or {}
+            donor_id = data.get("donorId")
+            if status == RequestStatus.CANCELLED and _norm(data.get("status")) == OfferStatus.PENDING:
+                # A cancelled request must not leave offers "Waiting for PRC"
+                # (X2): close it. Its own "Request cancelled" notification
+                # (OFFER_REJECTED, rejectionReason request_cancelled) is the
+                # donor's only notice, so none is sent here. If it changed
+                # meanwhile (withdrawn, handled by PRC) it is left alone.
+                try:
+                    self._close_pending_offer_of_cancelled_request(request_id, offer.id)
+                except Exception:
+                    log.exception("Could not close pending offer %s/%s", request_id, offer.id)
+                continue
             self._notify(donor_id, T.REQUEST_CLOSED_FOR_DONOR, closed,
                          content.request_closed_for_donor(intent.data, status), Route.MY_OFFERS,
                          requestId=request_id, offerId=offer.id)
+
+    def _close_pending_offer_of_cancelled_request(self, request_id: str, offer_id: str) -> bool:
+        """Close one still-pending offer of a cancelled request (X2).
+
+        Same fields as the admin portal's approved cancellation: status
+        rejected, rejectionReason request_cancelled; everything else on the
+        offer is kept. One small transaction per offer (no batch size limit),
+        re-reading both documents, so it is safe to run again (after a
+        restart) and never touches donated, withdrawn or rejected offers.
+        True when this call closed it.
+        """
+        request_ref = self._db.collection("blood_requests").document(request_id)
+        offer_ref = request_ref.collection("offers").document(offer_id)
+
+        @firestore.transactional
+        def close(transaction) -> bool:
+            request = request_ref.get(transaction=transaction)
+            offer = offer_ref.get(transaction=transaction)
+            if not request.exists or _norm((request.to_dict() or {}).get("status")) != RequestStatus.CANCELLED:
+                return False
+            if not offer.exists or _norm((offer.to_dict() or {}).get("status")) != OfferStatus.PENDING:
+                return False
+            transaction.update(offer_ref, {
+                "status": OfferStatus.REJECTED,
+                "rejectionReason": OFFER_CLOSED_BY_CANCELLATION,
+                "rejectedBy": SYSTEM_ACTOR,
+                "rejectedAt": firestore.SERVER_TIMESTAMP,
+                "updatedAt": firestore.SERVER_TIMESTAMP,
+            })
+            return True
+
+        closed = close(self._db.transaction())
+        if closed:
+            log.info("Closed pending offer %s/%s of a cancelled request", request_id, offer_id)
+        return closed
 
     def _matching_donors(self, request: dict) -> list[DonorCandidate]:
         requester_id = self._requester_id(request) or ""
