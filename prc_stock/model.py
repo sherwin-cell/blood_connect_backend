@@ -50,9 +50,16 @@ def reserved_units(request: dict) -> int:
         return 0
 
 
+def outstanding_units(request: dict) -> int:
+    """Units still to come from donors after PRC's reservation (Chapter 1:
+    "matching applies to the outstanding units"). Same as
+    outstandingUnitsOf in the admin portal."""
+    return max(0, units_needed(request) - reserved_units(request))
+
+
 def covered_by_prc_stock(request: dict) -> bool:
     """PRC reserved every unit, so no donors need to be alerted."""
-    return reserved_units(request) >= units_needed(request)
+    return outstanding_units(request) == 0
 
 
 def is_archived(request: dict) -> bool:

@@ -35,10 +35,13 @@ class FirestorePrcStockStore:
     def apply(self, request_id: str, build: Callable[[Optional[dict]], Union[Plan, Outcome]]
               ) -> Union[Plan, Outcome]:
         request_ref = self._db.collection(REQUESTS).document(request_id)
+        summary_ref = self._db.collection(SUMMARIES).document(request_id)
 
         @firestore.transactional
         def run(transaction):
+            # All reads happen before any write in a transaction.
             snapshot = request_ref.get(transaction=transaction)
+            summary_exists = summary_ref.get(transaction=transaction).exists
             result = build(snapshot.to_dict() if snapshot.exists else None)
             if isinstance(result, Outcome):
                 return result
@@ -47,7 +50,9 @@ class FirestorePrcStockStore:
                 "prcStockNotices": firestore.ArrayUnion([result.notice_entry]),
             })
             if result.summary is not None:
-                transaction.set(self._db.collection(SUMMARIES).document(request_id), result.summary)
+                transaction.set(summary_ref, result.summary)
+            elif result.summary_update is not None and summary_exists:
+                transaction.update(summary_ref, result.summary_update)
             if result.submission_id:
                 transaction.update(
                     self._db.collection(ID_VERIFICATIONS).document(result.submission_id),

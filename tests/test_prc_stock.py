@@ -11,7 +11,7 @@ from notifications import content
 from notifications.preferences import push_allowed
 from notifications.constants import NotificationType as T
 from prc_stock import router as prc_router
-from prc_stock.model import covered_by_prc_stock, units_needed
+from prc_stock.model import covered_by_prc_stock, outstanding_units, units_needed
 from prc_stock.service import Code, Notice, Outcome, PrcStockService, plan_notice
 
 NOW = datetime(2026, 11, 24, 3, 0, tzinfo=timezone.utc)
@@ -78,6 +78,19 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan.summary["requestId"], "r1")
         self.assertEqual(plan.summary["status"], "active")
         self.assertNotIn("patientName", plan.summary)
+        # Donors are asked only for the units PRC's stock does not cover.
+        self.assertEqual(plan.summary["unitsRequired"], 3)
+        self.assertEqual(plan.summary["outstandingUnits"], 1)
+        self.assertIsNone(plan.summary_update)
+
+    def test_new_reservation_on_open_request_updates_outstanding_units(self):
+        plan = plan_notice(request(status="active", unitsRequired=5), GOOD, "prc", NOW, TS)
+        self.assertIsNone(plan.summary)
+        self.assertEqual(plan.summary_update, {"outstandingUnits": 3, "updatedAt": TS})
+
+    def test_reservation_covering_the_rest_leaves_no_outstanding_units(self):
+        plan = plan_notice(request(status="active", unitsRequired=2), GOOD, "prc", NOW, TS)
+        self.assertEqual(plan.summary_update["outstandingUnits"], 0)
 
     def test_open_request_keeps_its_status(self):
         plan = plan_notice(request(status="matched", prcStockNotices=[{}]), GOOD, "prc", NOW, TS)
@@ -105,6 +118,9 @@ class PlanTest(unittest.TestCase):
     def test_model_helpers(self):
         self.assertEqual(units_needed({"unitsNeeded": "3"}), 3)
         self.assertEqual(units_needed({}), 1)
+        self.assertEqual(outstanding_units({"unitsRequired": 3, "prcStock": {"reservedUnits": 2}}), 1)
+        self.assertEqual(outstanding_units({"unitsRequired": 3}), 3)
+        self.assertEqual(outstanding_units({"unitsRequired": 2, "prcStock": {"reservedUnits": 5}}), 0)
         self.assertTrue(covered_by_prc_stock({"unitsRequired": 2, "prcStock": {"reservedUnits": 2}}))
         self.assertFalse(covered_by_prc_stock({"unitsRequired": 2, "prcStock": {"reservedUnits": 1}}))
         self.assertFalse(covered_by_prc_stock({"unitsRequired": 1}))

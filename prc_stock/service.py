@@ -58,6 +58,9 @@ class Plan:
     approve: bool
     summary: Optional[dict]  # request_summaries doc to publish, if any
     submission_id: Optional[str]  # id_verifications doc to approve, if any
+    # Fields to update on an existing request_summaries doc (open request
+    # whose reservation changed), if any.
+    summary_update: Optional[dict] = None
 
 
 def clean_notice(notice: Notice) -> Union[Notice, Outcome]:
@@ -109,8 +112,11 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
         # Reviewing and reserving stock in one step approves the request.
         update.update({"status": APPROVED_STATUS, "reviewedAt": timestamp, "reviewedBy": admin_uid})
 
+    # Donors are asked only for what PRC's stock does not cover.
+    outstanding = max(0, needed - units)
     summary = None
-    if approve and units < needed:
+    summary_update = None
+    if approve and outstanding > 0:
         # The rest still has to come from donors: publish the request to them
         # as the portal's Approve does. Fully covered requests stay hidden.
         summary = {
@@ -118,6 +124,7 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
             "bloodType": request.get("bloodType"),
             "component": request.get("component"),
             "unitsRequired": request.get("unitsRequired"),
+            "outstandingUnits": outstanding,
             "urgency": request.get("urgency"),
             "hospitalName": request.get("hospitalName"),
             "neededByDate": request.get("neededByDate") or request.get("neededBy")
@@ -126,6 +133,10 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
             "createdAt": request.get("createdAt") or timestamp,
             "updatedAt": timestamp,
         }
+    elif not approve:
+        # Already open: keep the donors' view in step with the new
+        # reservation (applied only if the request was published to donors).
+        summary_update = {"outstandingUnits": outstanding, "updatedAt": timestamp}
 
     return Plan(
         request_update=update,
@@ -142,6 +153,7 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
         approve=approve,
         summary=summary,
         submission_id=(request.get("idVerificationSubmissionId") or None) if approve else None,
+        summary_update=summary_update,
     )
 
 
