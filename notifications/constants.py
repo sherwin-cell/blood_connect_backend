@@ -16,6 +16,8 @@ class RequestStatus:
     APPROVED = "approved"
     ACTIVE = "active"  # legacy alias of approved; what the admin app writes
     MATCHED = "matched"
+    # PRC confirmed blood is ready for release (Step 4); still open.
+    READY_FOR_PICKUP = "ready_for_pickup"
     FULFILLED = "fulfilled"
     CANCELLED = "cancelled"
     REJECTED = "rejected"
@@ -77,6 +79,11 @@ class NotificationType:
     REQUEST_CLOSED_FOR_DONOR = "request_closed_for_donor"
     # PRC reserved units from its own blood bank (POST /api/admin/requests/{id}/prc-stock).
     PRC_STOCK_AVAILABLE = "prc_stock_available"
+    # Step 4, one per fulfillmentLog entry on the request (admin portal).
+    REQUEST_READY_FOR_PICKUP = "request_ready_for_pickup"
+    REQUEST_PICKUP_EXTENDED = "request_pickup_extended"
+    REQUEST_UNITS_RELEASED = "request_units_released"
+    REQUEST_STOCK_RETURNED = "request_stock_returned"
 
     OFFER_RECEIVED = "offer_received"  # to requester
     OFFER_CONFIRMED_FOR_REQUESTER = "offer_confirmed_for_requester"

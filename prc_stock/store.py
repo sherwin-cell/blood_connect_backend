@@ -32,17 +32,25 @@ class FirestorePrcStockStore:
         snapshot = self._db.collection("users").document(uid).get()
         return snapshot.exists and (snapshot.to_dict() or {}).get("role") == "admin"
 
-    def apply(self, request_id: str, build: Callable[[Optional[dict]], Union[Plan, Outcome]]
+    def apply(self, request_id: str, build: Callable[[Optional[dict], list], Union[Plan, Outcome]]
               ) -> Union[Plan, Outcome]:
         request_ref = self._db.collection(REQUESTS).document(request_id)
         summary_ref = self._db.collection(SUMMARIES).document(request_id)
+        # Step 4 limits depend on the offers (confirmed, collected): list
+        # them, then re-read each inside the transaction.
+        offer_refs = [doc.reference for doc in request_ref.collection("offers").stream()]
 
         @firestore.transactional
         def run(transaction):
             # All reads happen before any write in a transaction.
             snapshot = request_ref.get(transaction=transaction)
             summary_exists = summary_ref.get(transaction=transaction).exists
-            result = build(snapshot.to_dict() if snapshot.exists else None)
+            offers = []
+            for ref in offer_refs:
+                offer = ref.get(transaction=transaction)
+                if offer.exists:
+                    offers.append({"id": offer.id, "status": (offer.to_dict() or {}).get("status")})
+            result = build(snapshot.to_dict() if snapshot.exists else None, offers)
             if isinstance(result, Outcome):
                 return result
             transaction.update(request_ref, {

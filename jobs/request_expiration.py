@@ -9,6 +9,11 @@ marked expired as soon as either is true:
 
 A request with neither a needed-by date nor createdAt never expires.
 
+Step 4 (decision 3): a request with committed blood is never expired
+automatically: confirmed or collected donors, a current PRC reservation,
+Ready for Pickup, or units released or allocated to it. It is skipped and
+the admin portal flags it as past its needed-by date for PRC review.
+
 The request and its donor-facing request_summaries entry are updated in one
 transaction, the same way the app closes them on cancel and the admin app on
 fulfil. The request is re-read inside the transaction, so a request PRC
@@ -32,6 +37,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 
 from notifications.config import _bool, _int
 from notifications.constants import PH_TZ, RequestStatus
+from prc_stock.model import has_committed_blood
 
 log = logging.getLogger(__name__)
 
@@ -147,10 +153,14 @@ def is_overdue(request: Optional[dict], now: datetime) -> bool:
 
 
 def expiration_updates(
-    request: Optional[dict], summary_exists: bool, now: datetime, timestamp: Any
+    request: Optional[dict], summary_exists: bool, now: datetime, timestamp: Any,
+    offers: Optional[list] = None,
 ) -> Optional[tuple[dict, Optional[dict]]]:
-    """(request update, summary update or None), or None to leave it alone."""
+    """(request update, summary update or None), or None to leave it alone.
+    `offers` = [{"id", "status"}]: committed blood means PRC reviews it."""
     if not is_overdue(request, now):
+        return None
+    if has_committed_blood(request, list(offers or [])):
         return None
     request_update = {
         "status": RequestStatus.EXPIRED,
@@ -169,14 +179,22 @@ def expiration_updates(
 
 
 @firestore.transactional
-def _expire_in_transaction(transaction, request_ref, summary_ref, now: datetime) -> bool:
+def _expire_in_transaction(transaction, request_ref, summary_ref, now: datetime,
+                           offer_refs=()) -> bool:
     request = request_ref.get(transaction=transaction)
     summary = summary_ref.get(transaction=transaction)
+    # Re-read the offers too: a donor PRC confirms meanwhile stops the expiry.
+    offers = []
+    for ref in offer_refs:
+        offer = ref.get(transaction=transaction)
+        if offer.exists:
+            offers.append({"id": offer.id, "status": (offer.to_dict() or {}).get("status")})
     updates = expiration_updates(
         request.to_dict() if request.exists else None,
         summary.exists,
         now,
         firestore.SERVER_TIMESTAMP,
+        offers,
     )
     if updates is None:
         return False
@@ -262,9 +280,11 @@ class RequestExpirer:
         return expired
 
     def _expire(self, request_id: str, now: datetime) -> bool:
+        request_ref = self._db.collection(REQUESTS).document(request_id)
         return _expire_in_transaction(
             self._db.transaction(),
-            self._db.collection(REQUESTS).document(request_id),
+            request_ref,
             self._db.collection(SUMMARIES).document(request_id),
             now,
+            [doc.reference for doc in request_ref.collection("offers").stream()],
         )

@@ -43,6 +43,8 @@ CATEGORY_BY_TYPE = {
     T.REQUEST_EXPIRED: REQUEST_UPDATES,
     T.REQUEST_CANCELLATION_APPROVED: REQUEST_UPDATES,
     T.REQUEST_CANCELLATION_DECLINED: REQUEST_UPDATES,
+    T.REQUEST_UNITS_RELEASED: REQUEST_UPDATES,
+    T.REQUEST_STOCK_RETURNED: REQUEST_UPDATES,
     T.OFFER_RECEIVED: REQUEST_UPDATES,
     T.OFFER_CONFIRMED_FOR_REQUESTER: REQUEST_UPDATES,
     T.REQUEST_OPEN: DONOR_ALERTS,
@@ -58,6 +60,8 @@ CATEGORY_BY_TYPE = {
     # ID_VERIFICATION_* are not listed: account results are always pushed.
     # PRC_STOCK_AVAILABLE is not listed either: reserved blood must be picked
     # up in time, so that notice is pushed even with request updates off.
+    # The same holds for REQUEST_READY_FOR_PICKUP and REQUEST_PICKUP_EXTENDED
+    # (12-hour pickup window, Step 4).
 }
 
 

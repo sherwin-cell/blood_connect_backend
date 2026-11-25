@@ -1,0 +1,126 @@
+{
+  "_comment": "Step 4 shared accounting table. IDENTICAL copies live in blood-connect-admin (src/services/firestore/fulfillment_cases.json), blood_connect_backend (tests/fixtures/fulfillment_cases.json) and blood_connect (test/fixtures/fulfillment_cases.json); each repo's tests check its own implementation against every case. N requested, S reserved PRC stock, Rs/Rd released from stock/donors, Cc confirmed-not-collected offers, unassessed collected offers without a PRC record (1 expected each), allocatedOpen allocated-not-released donor units. remaining = N-Rs-Rd; outstanding = N-S-Rs-Rd; coverage = Cc+unassessed+allocatedOpen; stillNeeded (U) = outstanding-coverage. maxReservation/minReservation bound a new PRC stock notice.",
+  "cases": [
+    {
+      "name": "approved, nothing committed",
+      "request": { "status": "active", "unitsRequired": 3 },
+      "offers": [],
+      "expect": { "N": 3, "S": 0, "Rs": 0, "Rd": 0, "Cc": 0, "unassessed": 0, "allocatedOpen": 0, "coverage": 0, "readyStock": 0, "readyDonor": 0, "remaining": 3, "outstanding": 3, "stillNeeded": 3, "acceptingOffers": true, "maxReservation": 3, "minReservation": 1 }
+    },
+    {
+      "name": "worked example 1: stock reserves 1, 2 donors confirmed",
+      "request": { "status": "matched", "unitsRequired": 3, "prcStock": { "reservedUnits": 1 } },
+      "offers": [{ "id": "a", "status": "approved" }, { "id": "b", "status": "approved" }],
+      "expect": { "N": 3, "S": 1, "Rs": 0, "Rd": 0, "Cc": 2, "unassessed": 0, "allocatedOpen": 0, "coverage": 2, "readyStock": 0, "readyDonor": 0, "remaining": 3, "outstanding": 2, "stillNeeded": 0, "acceptingOffers": false, "maxReservation": 3, "minReservation": 1 }
+    },
+    {
+      "name": "worked example 2: both donors collected, not assessed (1 expected each; K and Cc never overlap)",
+      "request": { "status": "matched", "unitsRequired": 3, "prcStock": { "reservedUnits": 1 } },
+      "offers": [{ "id": "a", "status": "donated" }, { "id": "b", "status": "donated" }],
+      "expect": { "N": 3, "S": 1, "Rs": 0, "Rd": 0, "Cc": 0, "unassessed": 2, "allocatedOpen": 0, "coverage": 2, "readyStock": 0, "readyDonor": 0, "remaining": 3, "outstanding": 2, "stillNeeded": 0, "acceptingOffers": false, "maxReservation": 3, "minReservation": 1 }
+    },
+    {
+      "name": "worked example 3: stock unit released",
+      "request": { "status": "matched", "unitsRequired": 3, "prcStock": { "reservedUnits": 0 }, "fulfillment": { "releasedFromStock": 1, "releasedFromDonors": 0 } },
+      "offers": [{ "id": "a", "status": "donated" }, { "id": "b", "status": "donated" }],
+      "expect": { "N": 3, "S": 0, "Rs": 1, "Rd": 0, "Cc": 0, "unassessed": 2, "allocatedOpen": 0, "coverage": 2, "readyStock": 0, "readyDonor": 0, "remaining": 2, "outstanding": 2, "stillNeeded": 0, "acceptingOffers": false, "maxReservation": 2, "minReservation": 1 }
+    },
+    {
+      "name": "worked example 4: A ready (1 allocated), B not usable: reopens to donors",
+      "request": {
+        "status": "ready_for_pickup", "unitsRequired": 3, "prcStock": { "reservedUnits": 0 },
+        "fulfillment": { "releasedFromStock": 1, "releasedFromDonors": 0 },
+        "pickup": { "fromStock": 0, "instructions": "PRC desk", "windowHours": 12 },
+        "donorCollections": {
+          "a": { "assessed": true, "usableUnits": 1, "unusableUnits": 0, "allocatedUnits": 1, "readyUnits": 1, "releasedUnits": 0 },
+          "b": { "assessed": true, "usableUnits": 0, "unusableUnits": 1, "allocatedUnits": 0, "readyUnits": 0, "releasedUnits": 0 }
+        }
+      },
+      "offers": [{ "id": "a", "status": "donated" }, { "id": "b", "status": "donated" }],
+      "expect": { "N": 3, "S": 0, "Rs": 1, "Rd": 0, "Cc": 0, "unassessed": 0, "allocatedOpen": 1, "coverage": 1, "readyStock": 0, "readyDonor": 1, "remaining": 2, "outstanding": 2, "stillNeeded": 1, "acceptingOffers": true, "maxReservation": 1, "minReservation": 1 }
+    },
+    {
+      "name": "worked example 5: A released",
+      "request": {
+        "status": "active", "unitsRequired": 3, "prcStock": { "reservedUnits": 0 },
+        "fulfillment": { "releasedFromStock": 1, "releasedFromDonors": 1 },
+        "donorCollections": {
+          "a": { "assessed": true, "usableUnits": 1, "unusableUnits": 0, "allocatedUnits": 1, "readyUnits": 0, "releasedUnits": 1 },
+          "b": { "assessed": true, "usableUnits": 0, "unusableUnits": 1, "allocatedUnits": 0, "readyUnits": 0, "releasedUnits": 0 }
+        }
+      },
+      "offers": [{ "id": "a", "status": "donated" }, { "id": "b", "status": "donated" }],
+      "expect": { "N": 3, "S": 0, "Rs": 1, "Rd": 1, "Cc": 0, "unassessed": 0, "allocatedOpen": 0, "coverage": 0, "readyStock": 0, "readyDonor": 0, "remaining": 1, "outstanding": 1, "stillNeeded": 1, "acceptingOffers": true, "maxReservation": 1, "minReservation": 1 }
+    },
+    {
+      "name": "one unit per collection equals N-Rs-S-K-Cc",
+      "request": { "status": "active", "unitsRequired": 4, "prcStock": { "reservedUnits": 1 } },
+      "offers": [{ "id": "a", "status": "approved" }, { "id": "b", "status": "donated" }],
+      "expect": { "N": 4, "S": 1, "Rs": 0, "Rd": 0, "Cc": 1, "unassessed": 1, "allocatedOpen": 0, "coverage": 2, "readyStock": 0, "readyDonor": 0, "remaining": 4, "outstanding": 3, "stillNeeded": 1, "acceptingOffers": true, "maxReservation": 4, "minReservation": 1 }
+    },
+    {
+      "name": "N=1, collection with 2 usable, 1 allocated: extra unit stays with PRC",
+      "request": {
+        "status": "matched", "unitsRequired": 1,
+        "donorCollections": { "o": { "assessed": true, "usableUnits": 2, "unusableUnits": 0, "allocatedUnits": 1, "readyUnits": 0, "releasedUnits": 0 } }
+      },
+      "offers": [{ "id": "o", "status": "donated" }],
+      "expect": { "N": 1, "S": 0, "Rs": 0, "Rd": 0, "Cc": 0, "unassessed": 0, "allocatedOpen": 1, "coverage": 1, "readyStock": 0, "readyDonor": 0, "remaining": 1, "outstanding": 1, "stillNeeded": 0, "acceptingOffers": false, "maxReservation": 0, "minReservation": 0 }
+    },
+    {
+      "name": "two-unit collection: 1 released, 1 still ready",
+      "request": {
+        "status": "ready_for_pickup", "unitsRequired": 3,
+        "fulfillment": { "releasedFromStock": 0, "releasedFromDonors": 1 },
+        "pickup": { "fromStock": 0, "instructions": "PRC desk", "windowHours": 12 },
+        "donorCollections": { "o": { "assessed": true, "usableUnits": 2, "unusableUnits": 0, "allocatedUnits": 2, "readyUnits": 1, "releasedUnits": 1 } }
+      },
+      "offers": [{ "id": "o", "status": "donated" }],
+      "expect": { "N": 3, "S": 0, "Rs": 0, "Rd": 1, "Cc": 0, "unassessed": 0, "allocatedOpen": 1, "coverage": 1, "readyStock": 0, "readyDonor": 1, "remaining": 2, "outstanding": 2, "stillNeeded": 1, "acceptingOffers": true, "maxReservation": 1, "minReservation": 1 }
+    },
+    {
+      "name": "zero-yield collection counts nowhere",
+      "request": {
+        "status": "active", "unitsRequired": 2,
+        "donorCollections": { "o": { "assessed": true, "usableUnits": 0, "unusableUnits": 1, "allocatedUnits": 0, "readyUnits": 0, "releasedUnits": 0 } }
+      },
+      "offers": [{ "id": "o", "status": "donated" }],
+      "expect": { "N": 2, "S": 0, "Rs": 0, "Rd": 0, "Cc": 0, "unassessed": 0, "allocatedOpen": 0, "coverage": 0, "readyStock": 0, "readyDonor": 0, "remaining": 2, "outstanding": 2, "stillNeeded": 2, "acceptingOffers": true, "maxReservation": 2, "minReservation": 1 }
+    },
+    {
+      "name": "stock ready while donors still needed: ready_for_pickup keeps accepting offers",
+      "request": {
+        "status": "ready_for_pickup", "unitsRequired": 3, "prcStock": { "reservedUnits": 1 },
+        "pickup": { "fromStock": 1, "instructions": "PRC desk", "windowHours": 12 }
+      },
+      "offers": [{ "id": "x", "status": "withdrawn" }, { "id": "y", "status": "rejected" }, { "id": "z", "status": "pending" }],
+      "expect": { "N": 3, "S": 1, "Rs": 0, "Rd": 0, "Cc": 0, "unassessed": 0, "allocatedOpen": 0, "coverage": 0, "readyStock": 1, "readyDonor": 0, "remaining": 3, "outstanding": 2, "stillNeeded": 2, "acceptingOffers": true, "maxReservation": 3, "minReservation": 1 }
+    },
+    {
+      "name": "legacy accepted offer counts as confirmed",
+      "request": { "status": "approved", "unitsRequired": 2 },
+      "offers": [{ "id": "a", "status": "accepted" }],
+      "expect": { "N": 2, "S": 0, "Rs": 0, "Rd": 0, "Cc": 1, "unassessed": 0, "allocatedOpen": 0, "coverage": 1, "readyStock": 0, "readyDonor": 0, "remaining": 2, "outstanding": 2, "stillNeeded": 1, "acceptingOffers": true, "maxReservation": 2, "minReservation": 1 }
+    },
+    {
+      "name": "fully released: remaining 0, closed",
+      "request": {
+        "status": "fulfilled", "unitsRequired": 2, "prcStock": { "reservedUnits": 0 },
+        "fulfillment": { "releasedFromStock": 1, "releasedFromDonors": 1 },
+        "donorCollections": { "o": { "assessed": true, "usableUnits": 1, "unusableUnits": 0, "allocatedUnits": 1, "readyUnits": 0, "releasedUnits": 1 } }
+      },
+      "offers": [{ "id": "o", "status": "donated" }],
+      "expect": { "N": 2, "S": 0, "Rs": 1, "Rd": 1, "Cc": 0, "unassessed": 0, "allocatedOpen": 0, "coverage": 0, "readyStock": 0, "readyDonor": 0, "remaining": 0, "outstanding": 0, "stillNeeded": 0, "acceptingOffers": false, "maxReservation": 0, "minReservation": 0 }
+    },
+    {
+      "name": "malformed counts are treated as 0",
+      "request": {
+        "status": "active", "unitsRequired": "2", "prcStock": { "reservedUnits": -3 },
+        "fulfillment": { "releasedFromStock": 1.5, "releasedFromDonors": "x" },
+        "donorCollections": { "o": { "assessed": true, "usableUnits": -1, "allocatedUnits": "2", "readyUnits": null, "releasedUnits": 0 } }
+      },
+      "offers": [{ "id": "o", "status": "donated" }],
+      "expect": { "N": 2, "S": 0, "Rs": 0, "Rd": 0, "Cc": 0, "unassessed": 0, "allocatedOpen": 0, "coverage": 0, "readyStock": 0, "readyDonor": 0, "remaining": 2, "outstanding": 2, "stillNeeded": 2, "acceptingOffers": true, "maxReservation": 2, "minReservation": 1 }
+    }
+  ]
+}

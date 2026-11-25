@@ -8,7 +8,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional, Protocol, Union
 
-from .model import OPEN, PENDING, is_archived, status_of, units_needed
+from .model import (
+    OPEN,
+    PENDING,
+    accepting_offers,
+    is_archived,
+    quantities,
+    reservation_limits,
+    status_of,
+)
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +33,7 @@ class Code:
     ARCHIVED = "archived"
     CLOSED = "closed"
     INVALID_UNITS = "invalid_units"
+    NOTHING_TO_RESERVE = "nothing_to_reserve"
     INVALID_INSTRUCTIONS = "invalid_instructions"
     INVALID_MESSAGE = "invalid_message"
     FAILED = "failed"
@@ -78,8 +87,10 @@ def clean_notice(notice: Notice) -> Union[Notice, Outcome]:
 
 
 def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: datetime,
-                timestamp: Any) -> Union[Plan, Outcome]:
-    """`timestamp` is written for server-set times (SERVER_TIMESTAMP in production)."""
+                timestamp: Any, offers: Optional[list] = None) -> Union[Plan, Outcome]:
+    """`timestamp` is written for server-set times (SERVER_TIMESTAMP in production).
+    `offers` = [{"id", "status"}] of the request, read in the same transaction."""
+    offers = list(offers or [])
     if request is None:
         return Outcome(404, Code.NOT_FOUND, "This blood request no longer exists.")
     if is_archived(request):
@@ -92,10 +103,25 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
     if not requester_id:
         return Outcome(409, Code.CLOSED, "This request has no requester to notify.")
 
-    needed = units_needed(request)
+    # Step 4: the notice replaces the reservation. Units already released
+    # and donor units allocated to this request leave less to reserve
+    # (Rs + S + allocated <= N), and stock already marked ready for pickup
+    # cannot be taken back by a smaller notice (PRC returns it instead).
+    low, high = reservation_limits(request, offers)
+    if high == 0:
+        return Outcome(409, Code.NOTHING_TO_RESERVE,
+                       "Every requested unit is already released or allocated from donors, "
+                       "so there is nothing left to reserve.")
     units = notice.reserved_units
-    if isinstance(units, bool) or not isinstance(units, int) or not 1 <= units <= needed:
-        return Outcome(400, Code.INVALID_UNITS, f"Reserve between 1 and {needed} unit(s).")
+    if isinstance(units, bool) or not isinstance(units, int) or not low <= units <= high:
+        message = f"Reserve between {low} and {high} unit(s)."
+        before = quantities(request, offers)
+        if before["readyStock"] > 0:
+            message += f" {before['readyStock']} reserved unit(s) are already ready for pickup."
+        if high < before["N"]:
+            message += (f" {before['Rs']} unit(s) were released from stock and "
+                        f"{before['allocatedTotal']} donor unit(s) are allocated.")
+        return Outcome(400, Code.INVALID_UNITS, message)
 
     approve = status == PENDING
     number = len(request.get("prcStockNotices") or []) + 1
@@ -107,13 +133,20 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
         "noticeCount": number,
         "chatMessageSent": False,  # set after the message is posted
     }
-    update = {"prcStock": stock, "updatedAt": timestamp}
+    try:
+        revision = int(request.get("fulfillmentRevision") or 0)
+    except (TypeError, ValueError):
+        revision = 0
+    # A portal form prepared before this notice is refused (its revision is stale).
+    update = {"prcStock": stock, "updatedAt": timestamp, "fulfillmentRevision": revision + 1}
     if approve:
         # Reviewing and reserving stock in one step approves the request.
         update.update({"status": APPROVED_STATUS, "reviewedAt": timestamp, "reviewedBy": admin_uid})
 
     # Donors are asked only for what PRC's stock does not cover.
-    outstanding = max(0, needed - units)
+    after = quantities({**request, "prcStock": {"reservedUnits": units}}, offers)
+    outstanding = after["outstanding"]
+    accepting = accepting_offers(APPROVED_STATUS if approve else status, after)
     summary = None
     summary_update = None
     if approve and outstanding > 0:
@@ -125,6 +158,7 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
             "component": request.get("component"),
             "unitsRequired": request.get("unitsRequired"),
             "outstandingUnits": outstanding,
+            "acceptingOffers": accepting,
             "urgency": request.get("urgency"),
             "hospitalName": request.get("hospitalName"),
             "neededByDate": request.get("neededByDate") or request.get("neededBy")
@@ -136,7 +170,8 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
     elif not approve:
         # Already open: keep the donors' view in step with the new
         # reservation (applied only if the request was published to donors).
-        summary_update = {"outstandingUnits": outstanding, "updatedAt": timestamp}
+        summary_update = {"outstandingUnits": outstanding, "acceptingOffers": accepting,
+                          "updatedAt": timestamp}
 
     return Plan(
         request_update=update,
@@ -159,7 +194,8 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
 
 class PrcStockStore(Protocol):
     def is_admin(self, uid: str) -> bool: ...
-    def apply(self, request_id: str, build: Callable[[Optional[dict]], Union[Plan, Outcome]]
+    def apply(self, request_id: str,
+              build: Callable[[Optional[dict], list], Union[Plan, Outcome]]
               ) -> Union[Plan, Outcome]: ...
     def mark_chat_sent(self, request_id: str) -> None: ...
     def post_support_message(self, requester_id: str, text: str, request_id: str) -> None: ...
@@ -188,13 +224,13 @@ class PrcStockService:
 
         seen: dict = {}
 
-        def build(request: Optional[dict]):
+        def build(request: Optional[dict], offers: Optional[list] = None):
             # A transaction may retry: keep only the last read.
             seen.clear()
             if request is not None:
                 seen.update(request)
             return plan_notice({**request, "id": request_id} if request else None, cleaned,
-                               caller_uid, self._clock(), self._timestamp)
+                               caller_uid, self._clock(), self._timestamp, offers)
 
         try:
             result = self._store.apply(request_id, build)

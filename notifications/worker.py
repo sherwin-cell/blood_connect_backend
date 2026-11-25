@@ -362,6 +362,7 @@ class NotificationWorker:
             Kind.REQUEST_CANCELLED: self._request_closed,
             Kind.REQUEST_EXPIRED: self._request_closed,
             Kind.REQUEST_CANCELLATION_DECLINED: self._request_cancellation_declined,
+            Kind.REQUEST_FULFILLMENT_LOGGED: self._request_fulfillment_logged,
             Kind.OFFER_CREATED: self._offer_created,
             Kind.OFFER_APPROVED: self._offer_approved,
             Kind.OFFER_REJECTED: self._offer_rejected,
@@ -448,6 +449,22 @@ class NotificationWorker:
         self._notify(self._requester_id(intent.data), T.REQUEST_CANCELLATION_DECLINED, intent,
                      content.request_cancellation_declined(intent.data), Route.ACTIVITY,
                      requestId=intent.ids["requestId"])
+
+    def _request_fulfillment_logged(self, intent: Intent) -> None:
+        """Step 4: ready for pickup, extended, units released, stock returned."""
+        entry = intent.ids.get("entry") or {}
+        request = intent.data
+        notification_type, text = {
+            "ready": (T.REQUEST_READY_FOR_PICKUP, lambda: content.request_ready_for_pickup(request, entry)),
+            "extended": (T.REQUEST_PICKUP_EXTENDED,
+                         lambda: content.request_pickup_extended(request, entry)),
+            "released": (T.REQUEST_UNITS_RELEASED,
+                         lambda: content.request_units_released(request, entry)),
+            "returned_to_stock": (T.REQUEST_STOCK_RETURNED,
+                                  lambda: content.request_stock_returned(request, entry)),
+        }[intent.ids["entryType"]]
+        self._notify(self._requester_id(request), notification_type, intent, text(),
+                     Route.ACTIVITY, requestId=intent.ids["requestId"])
 
     def _request_closed(self, intent: Intent) -> None:
         request_id = intent.ids["requestId"]

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+
+from .constants import PH_TZ
 
 
 def _blood(data: dict) -> str:
@@ -87,10 +89,130 @@ def request_rejected(request: dict) -> tuple[str, str]:
     )
 
 
+def _units(n: int) -> str:
+    return f"{n} unit{'' if n == 1 else 's'}"
+
+
+def _counts(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _released(request: dict) -> int:
+    f = request.get("fulfillment") if isinstance(request.get("fulfillment"), dict) else {}
+    return _counts(f.get("releasedFromStock")) + _counts(f.get("releasedFromDonors"))
+
+
+def _needed(request: dict) -> int:
+    try:
+        return max(1, int(request.get("unitsRequired") or request.get("unitsNeeded") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def ph_time(value) -> str:
+    """'Nov 27, 9:30 PM' in Philippines time."""
+    if not isinstance(value, datetime):
+        return ""
+    local = (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(PH_TZ)
+    hour = local.strftime("%I").lstrip("0") or "12"
+    return f"{local.strftime('%b')} {local.day}, {hour}:{local.strftime('%M %p')}"
+
+
+def pickup_deadline(request: dict):
+    """readyAt + windowHours (12, plus 12 per extension), or None."""
+    pickup = request.get("pickup") if isinstance(request.get("pickup"), dict) else {}
+    ready_at = pickup.get("readyAt")
+    if not isinstance(ready_at, datetime):
+        return None
+    hours = _counts(pickup.get("windowHours")) or 12
+    return ready_at + timedelta(hours=hours)
+
+
 def request_fulfilled(request: dict) -> tuple[str, str]:
+    # Closing short (Step 4): fulfilled with fewer units released than requested.
+    if isinstance(request.get("fulfillment"), dict):
+        released, needed = _released(request), _needed(request)
+        if released == 0:
+            return (
+                "Request closed: no units released",
+                f"PRC closed your {_blood(request)} request with no units released. "
+                "Contact PRC if blood is still needed.",
+            )
+        if released < needed:
+            return (
+                "Request completed: partially fulfilled",
+                f"PRC completed your {_blood(request)} request with {released} of "
+                f"{_units(needed)} released.",
+            )
     return (
         "Blood request fulfilled",
         f"PRC marked your {_blood(request)} request as fulfilled.",
+    )
+
+
+def _entry_units(entry: dict) -> int:
+    return _counts(entry.get("fromStock")) + sum(
+        _counts(d.get("units")) for d in (entry.get("donorUnits") or []) if isinstance(d, dict))
+
+
+def _released_through(request: dict, entry: dict) -> int:
+    """Units released up to and including `entry` in fulfillmentLog, so a
+    notice processed late still reports the count at that release."""
+    log = request.get("fulfillmentLog")
+    if not isinstance(log, list) or entry.get("id") is None:
+        return _released(request)
+    total = 0
+    for item in log:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "released":
+            total += _entry_units(item)
+        if item.get("id") == entry.get("id"):
+            return total
+    return _released(request)
+
+
+def request_ready_for_pickup(request: dict, entry: dict) -> tuple[str, str]:
+    """From the log entry (units PRC just marked ready, its instructions);
+    the deadline from the current pickup while it still exists."""
+    pickup = request.get("pickup") if isinstance(request.get("pickup"), dict) else {}
+    units = _entry_units(entry)
+    deadline = ph_time(pickup_deadline(request))
+    verb = "is" if units == 1 else "are"
+    text = (f"{_units(units)} of {_blood(request)} {verb} ready at PRC Sorsogon." if units
+            else f"Blood for your {_blood(request)} request is ready at PRC Sorsogon.")
+    if deadline:
+        text += f" Pick up by {deadline}."
+    instructions = str(entry.get("instructions") or pickup.get("instructions") or "").strip()
+    if instructions:
+        text += f" {instructions}"
+    return ("Blood ready for pickup", _excerpt(text, 240))
+
+
+def request_pickup_extended(request: dict, entry: dict) -> tuple[str, str]:
+    deadline = ph_time(entry.get("deadline")) or ph_time(pickup_deadline(request))
+    return (
+        "Pickup time extended",
+        f"PRC extended the pickup time for your {_blood(request)} request"
+        + (f" to {deadline}." if deadline else "."),
+    )
+
+
+def request_units_released(request: dict, entry: dict) -> tuple[str, str]:
+    units = _entry_units(entry)
+    released, needed = _released_through(request, entry), _needed(request)
+    return (
+        f"{released} of {_units(needed)} released",
+        f"PRC released {_units(units)} of {_blood(request)} for your request. "
+        f"{_units(max(0, needed - released))} still pending.",
+    )
+
+
+def request_stock_returned(request: dict, entry: dict) -> tuple[str, str]:
+    return (
+        "Reserved blood updated",
+        f"PRC returned {_units(_counts(entry.get('fromStock')))} reserved for your "
+        f"{_blood(request)} request to its stock. Open Blood-Connect for the latest status.",
     )
 
 

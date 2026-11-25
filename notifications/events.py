@@ -41,6 +41,8 @@ class Kind:
     REQUEST_CANCELLED = "request_cancelled"
     REQUEST_EXPIRED = "request_expired"
     REQUEST_CANCELLATION_DECLINED = "request_cancellation_declined"
+    # Step 4: one per new fulfillmentLog entry the requester should hear about.
+    REQUEST_FULFILLMENT_LOGGED = "request_fulfillment_logged"
     OFFER_CREATED = "offer_created"
     OFFER_APPROVED = "offer_approved"
     OFFER_REJECTED = "offer_rejected"
@@ -159,7 +161,47 @@ _REQUEST_TRANSITIONS = {
 
 
 def _detect_request(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
-    return _detect_request_status(ids, before, after) + _detect_cancellation_declined(ids, before, after)
+    return (
+        _detect_request_status(ids, before, after)
+        + _detect_cancellation_declined(ids, before, after)
+        + _detect_fulfillment_log(ids, before, after)
+    )
+
+
+# fulfillmentLog entry types the requester is told about. "released" entries
+# that complete the request are covered by the fulfilled notice instead.
+NOTIFIED_LOG_TYPES = ("ready", "extended", "released", "returned_to_stock")
+
+
+def _log_entries(data: Optional[dict]) -> list:
+    log = (data or {}).get("fulfillmentLog")
+    return [e for e in log if isinstance(e, dict)] if isinstance(log, list) else []
+
+
+def _detect_fulfillment_log(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
+    """New fulfillmentLog entries (Step 4). Each entry has a unique id, which
+    is the event key, so re-processing a change never notifies twice."""
+    seen = {e.get("id") for e in _log_entries(before)}
+    intents = []
+    for entry in _log_entries(after):
+        entry_id = entry.get("id")
+        if not entry_id or entry_id in seen:
+            continue
+        kind = norm(entry.get("type"))
+        if kind not in NOTIFIED_LOG_TYPES:
+            continue
+        if kind == "released" and entry.get("completes") is True:
+            continue
+        intents.append(
+            Intent(
+                kind=Kind.REQUEST_FULFILLMENT_LOGGED,
+                key=f"{ids['requestId']}_{entry_id}",
+                occurred_at=first_time(entry, "at") or first_time(after, "updatedAt"),
+                data=after,
+                ids={**ids, "entryType": kind, "entry": entry},
+            )
+        )
+    return intents
 
 
 def _cancellation_request(data: Optional[dict]) -> dict:

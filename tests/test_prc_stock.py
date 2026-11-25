@@ -86,7 +86,8 @@ class PlanTest(unittest.TestCase):
     def test_new_reservation_on_open_request_updates_outstanding_units(self):
         plan = plan_notice(request(status="active", unitsRequired=5), GOOD, "prc", NOW, TS)
         self.assertIsNone(plan.summary)
-        self.assertEqual(plan.summary_update, {"outstandingUnits": 3, "updatedAt": TS})
+        self.assertEqual(plan.summary_update,
+                         {"outstandingUnits": 3, "acceptingOffers": True, "updatedAt": TS})
 
     def test_reservation_covering_the_rest_leaves_no_outstanding_units(self):
         plan = plan_notice(request(status="active", unitsRequired=2), GOOD, "prc", NOW, TS)

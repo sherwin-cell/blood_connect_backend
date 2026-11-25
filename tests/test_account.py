@@ -266,9 +266,11 @@ class PushPreferencesTest(unittest.TestCase):
     def test_every_other_type_has_a_category(self):
         types = {v for k, v in vars(T).items() if k.isupper()}
         uncategorised = types - set(CATEGORY_BY_TYPE)
-        # Always pushed: account results, and reserved blood waiting at PRC.
+        # Always pushed: account results, reserved blood waiting at PRC, and
+        # the 12-hour pickup window (ready for pickup, extended).
         self.assertEqual(uncategorised, {T.ID_VERIFICATION_APPROVED, T.ID_VERIFICATION_REJECTED,
-                                         T.PRC_STOCK_AVAILABLE})
+                                         T.PRC_STOCK_AVAILABLE, T.REQUEST_READY_FOR_PICKUP,
+                                         T.REQUEST_PICKUP_EXTENDED})
 
 
 class DeliveryMutedTest(unittest.TestCase):
