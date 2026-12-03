@@ -39,6 +39,35 @@ class CancellationDetection(unittest.TestCase):
     def test_new_request_for_cancellation_is_not_a_notification(self):
         self.assertEqual(detect(events.REQUESTS, IDS, request(), request(cr=PENDING)), [])
 
+    # W8 (Official Workflow §2.3): the request itself shows
+    # "cancellation_requested" while PRC reviews.
+    def test_status_cancellation_requested_is_not_a_notification(self):
+        before = request(status="active")
+        after = request(status="cancellation_requested", cr={**PENDING, "previousStatus": "active"})
+        self.assertEqual(detect(events.REQUESTS, IDS, before, after), [])
+
+    def test_decline_back_to_open_is_not_a_new_approval(self):
+        # active and approved are in _REQUEST_TRANSITIONS: returning to them
+        # after a decline must not tell the requester (or donors) again.
+        for previous in ("active", "approved", "matched", "ready_for_pickup", "pending"):
+            with self.subTest(previous=previous):
+                before = request(status="cancellation_requested",
+                                 cr={**PENDING, "previousStatus": previous})
+                after = request(status=previous,
+                                cr={**DECLINED, "previousStatus": previous}, history=1)
+                self.assertEqual(kinds(detect(events.REQUESTS, IDS, before, after)),
+                                 [Kind.REQUEST_CANCELLATION_DECLINED])
+
+    def test_approval_from_cancellation_requested_is_cancelled(self):
+        before = request(status="cancellation_requested", cr={**PENDING, "previousStatus": "active"})
+        after = request(status="cancelled", cr={**APPROVED, "previousStatus": "active"},
+                        history=1, cancelledAt=T2, cancelledBy="prc")
+        self.assertEqual(kinds(detect(events.REQUESTS, IDS, before, after)), [Kind.REQUEST_CANCELLED])
+
+    def test_account_deletion_closes_requests_under_cancellation_review(self):
+        from account.store import IN_PROGRESS_REQUESTS
+        self.assertIn("cancellation_requested", IN_PROGRESS_REQUESTS)
+
     def test_decline_notifies_once_per_decision(self):
         before = request(cr=PENDING)
         after = request(cr=DECLINED, history=1)

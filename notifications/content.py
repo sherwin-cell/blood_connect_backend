@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from .constants import PH_TZ
+from prc_stock.model import quantities
 
 
 def _blood(data: dict) -> str:
@@ -40,6 +41,80 @@ def donor_application(status: str) -> tuple[str, str]:
     )
 
 
+def donor_cancellation(donor: dict, decision: str) -> tuple[str, str]:
+    """PRC decided the applicant's cancellation request (W12)."""
+    request = donor.get("cancellationRequest") if isinstance(donor.get("cancellationRequest"), dict) else {}
+    note = str(request.get("decisionNote") or "").strip()
+    if decision == "approved":
+        again = ("PRC allows you to apply again." if donor.get("reapplicationAllowed") is True
+                 else "You may apply again only if PRC allows it.")
+        return (
+            "Donor application cancelled",
+            _excerpt(f"PRC confirmed your cancellation request. {again}"
+                     + (f" PRC note: {note}" if note else ""), 240),
+        )
+    return (
+        "Cancellation request declined",
+        _excerpt("PRC kept your donor application open." + (f" Reason: {note}" if note else ""), 240),
+    )
+
+
+def _long_day(day: str) -> str:
+    from datetime import date
+
+    try:
+        d = date.fromisoformat(day)
+    except ValueError:
+        return day
+    return f"{d:%B} {d.day}, {d.year}"
+
+
+def donor_visit(donor: dict, result: str) -> tuple[str, str]:
+    """PRC recorded the donor's visit. The screening reason stays with PRC."""
+    screening = donor.get("lastScreening") if isinstance(donor.get("lastScreening"), dict) else {}
+    if result == "eligible":
+        last = str(donor.get("lastDonationDate") or "")
+        nxt = str(donor.get("nextEligibleDonationDate") or "")
+        return ("Donation Completed",
+                f"Thank you! Your donation{f' on {_long_day(last)}' if last else ''} is recorded."
+                + (f" You can give blood again from {_long_day(nxt)}." if nxt else ""))
+    if result == "deferred":
+        until = str(screening.get("deferredUntil") or "")
+        return ("Screening: not today",
+                "PRC asked you to come back later" + (f". You can donate again from {_long_day(until)}." if until else "."))
+    return ("PRC screening result",
+            "PRC found that you cannot donate blood at this time. For questions, contact PRC through Chat with PRC.")
+
+
+def donor_withdrawal(donor: dict, decision: str) -> tuple[str, str]:
+    """PRC decided the donor's request to stop being a donor."""
+    request = donor.get("withdrawalRequest") if isinstance(donor.get("withdrawalRequest"), dict) else {}
+    note = str(request.get("decisionNote") or "").strip()
+    if decision == "approved":
+        return (
+            "You are no longer an active donor",
+            _excerpt("PRC confirmed your request to stop being a donor. Thank you for donating."
+                     + (f" PRC note: {note}" if note else ""), 240),
+        )
+    return (
+        "Request to stop donating declined",
+        _excerpt("PRC kept you as an active donor." + (f" Reason: {note}" if note else ""), 240),
+    )
+
+
+def _visit_day(day: str, today=None) -> str:
+    """"tomorrow, Tue, Dec 8" or "on Mon, Dec 14" (Philippine time)."""
+    from datetime import date, datetime, timedelta, timezone
+
+    try:
+        visit = date.fromisoformat(day)
+    except ValueError:
+        return ""
+    today = today or datetime.now(timezone(timedelta(hours=8))).date()
+    label = f"{visit:%a}, {visit:%b} {visit.day}"
+    return f"tomorrow, {label}" if visit == today + timedelta(days=1) else f"on {label}"
+
+
 def donor_appointment(donor: dict) -> tuple[str, str]:
     status = str(donor.get("appointmentStatus") or "").strip().lower()
     appointment = donor.get("appointment") or {}
@@ -49,8 +124,30 @@ def donor_appointment(donor: dict) -> tuple[str, str]:
     where = str(appointment.get("location") or "").strip()
     details = ", ".join(part for part in (when, where) if part)
 
+    reason = str(appointment.get("reason") or "").strip()
+    walk_in = str(appointment.get("type") or "").strip().lower() == "walk_in"
+    if status == "requested":
+        return ("Visit booked", f"PRC will confirm your booking: {details}." if details
+                else "PRC will confirm your visit and tell you which day to come.")
+    if status == "declined":
+        return ("Appointment booking declined",
+                "PRC could not confirm your booking" + (f": {reason}" if reason else ".")
+                + " Please book another time or visit PRC as a walk-in.")
+    if status == "scheduled" and appointment.get("slotId"):
+        day = _visit_day(str(appointment.get("date") or ""))
+        hours = str(appointment.get("time") or "").strip()
+        place = f" at {where}" if where else ""
+        if not day:
+            return ("Appointment confirmed", "PRC confirmed your appointment. Bring your valid ID.")
+        return ("Appointment confirmed",
+                f"Come to PRC-Sorsogon {day}{f', {hours}' if hours else ''}{place}. Bring your valid ID.")
     if status == "scheduled":
         return ("Screening appointment scheduled", f"PRC scheduled your appointment: {details}." if details else "PRC scheduled your appointment.")
+    if status in ("cancelled", "canceled") and reason:
+        return ("Appointment cancelled",
+                f"PRC cannot see you on your booked day: {reason}. Open the app to book another day, or visit PRC as a walk-in.")
+    if status == "completed" and walk_in:
+        return ("Visit recorded", "Thank you for visiting PRC-Sorsogon.")
     if status in ("rescheduled", "updated"):
         return ("Appointment updated", f"Your appointment was changed: {details}." if details else "Your appointment details changed.")
     if status in ("cancelled", "canceled"):
@@ -183,10 +280,18 @@ def request_ready_for_pickup(request: dict, entry: dict) -> tuple[str, str]:
             else f"Blood for your {_blood(request)} request is ready at PRC Sorsogon.")
     if deadline:
         text += f" Pick up by {deadline}."
+    # Only some units ready: say the rest is still coming, so the requester
+    # does not take this as everything (Ready for Pickup per unit, Step 4).
+    # Only while the pickup is current: once released, the counts moved on.
+    q = quantities(request, [])
+    others = q["remaining"] - q["readyStock"] - q["readyDonor"] if pickup else 0
+    if others > 0:
+        text += (f" The other {_units(others)} {'is' if others == 1 else 'are'} still being arranged;"
+                 " you will be notified when ready.")
     instructions = str(entry.get("instructions") or pickup.get("instructions") or "").strip()
     if instructions:
         text += f" {instructions}"
-    return ("Blood ready for pickup", _excerpt(text, 240))
+    return ("Blood ready for pickup", _excerpt(text, 300))
 
 
 def request_pickup_extended(request: dict, entry: dict) -> tuple[str, str]:
@@ -205,6 +310,16 @@ def request_units_released(request: dict, entry: dict) -> tuple[str, str]:
         f"{released} of {_units(needed)} released",
         f"PRC released {_units(units)} of {_blood(request)} for your request. "
         f"{_units(max(0, needed - released))} still pending.",
+    )
+
+
+def request_no_longer_ready(request: dict, entry: dict) -> tuple[str, str]:
+    """PRC took back Ready for Pickup because the blood was not picked up."""
+    return (
+        "Blood no longer ready for pickup",
+        f"The blood for your {_blood(request)} request was not picked up in time and is "
+        "no longer ready for pickup. Please wait for a new Ready for Pickup notice "
+        "before going to PRC Sorsogon.",
     )
 
 
@@ -284,6 +399,13 @@ def offer_approved(offer: dict) -> tuple[str, str]:
 
 def offer_rejected(offer: dict) -> tuple[str, str]:
     reason = str(offer.get("rejectionReason") or "").strip().lower()
+    if reason == "request_removed":
+        # The request was deleted (request_cleanup.py).
+        return (
+            "Request no longer available",
+            f"The {_blood(offer)} request you offered to help with is no longer available. "
+            "You don't need to go to PRC for it. Thank you for offering.",
+        )
     if reason == "request_cancelled":
         # PRC approved the requester's cancellation (X2) and closed the offer.
         if offer.get("approvedAt") or offer.get("donorCode"):
@@ -314,6 +436,14 @@ def request_cancellation_declined(request: dict) -> tuple[str, str]:
     note = _excerpt(current.get("decisionNote") or "")
     message = f"PRC kept your {_blood(request)} request open."
     return ("Request kept open", f"{message} {note}" if note else f"{message} Open the app for details.")
+
+
+def offer_not_used(offer: dict) -> tuple[str, str]:
+    reason = str(offer.get("notUsedReason") or "").strip()
+    return ("Choose another request",
+            "Your donated blood could not be used for that request"
+            + (f": {reason}." if reason else ".")
+            + " It is still available. You can choose another matching request.")
 
 
 def offer_donated(offer: dict) -> tuple[str, str]:

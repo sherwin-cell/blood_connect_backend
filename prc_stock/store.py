@@ -14,7 +14,6 @@ from .service import NotifyFn, Outcome, Plan
 
 REQUESTS = "blood_requests"
 SUMMARIES = "request_summaries"
-ID_VERIFICATIONS = "id_verifications"
 CHATS = "chats"
 
 
@@ -61,11 +60,6 @@ class FirestorePrcStockStore:
                 transaction.set(summary_ref, result.summary)
             elif result.summary_update is not None and summary_exists:
                 transaction.update(summary_ref, result.summary_update)
-            if result.submission_id:
-                transaction.update(
-                    self._db.collection(ID_VERIFICATIONS).document(result.submission_id),
-                    {"status": "approved", "updatedAt": firestore.SERVER_TIMESTAMP},
-                )
             return result
 
         return run(self._db.transaction())
@@ -77,8 +71,9 @@ class FirestorePrcStockStore:
     def _user_name(self, uid: str) -> str:
         snapshot = self._db.collection("users").document(uid).get()
         data = (snapshot.to_dict() or {}) if snapshot.exists else {}
-        full = " ".join(p for p in (data.get("firstName"), data.get("lastName")) if p)
-        return str(data.get("fullName") or full or data.get("displayName") or "User")
+        # "First Middle Last", the same order as the app and admin portal.
+        full = " ".join(str(p).strip() for p in (data.get("firstName"), data.get("middleName"), data.get("lastName")) if p and str(p).strip())
+        return str(full or data.get("fullName") or data.get("displayName") or "User")
 
     def post_support_message(self, requester_id: str, text: str, request_id: str) -> None:
         """A PRC Support message in the requester's support chat, created the

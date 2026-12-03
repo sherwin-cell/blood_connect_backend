@@ -54,7 +54,7 @@ def get_service() -> FileService:
 @router.post("/{kind}")
 def upload_file(
     kind: str,
-    file: UploadFile = File(..., description="id_front / id_back: JPEG or PNG. brf: PDF. At most 10 MB."),
+    file: UploadFile = File(..., description="id_front / id_back / brf: JPEG or PNG photo. At most 10 MB."),
     claims: dict = Depends(verify_firebase_claims),
     service: FileService = Depends(get_service),
 ):

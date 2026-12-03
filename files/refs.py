@@ -2,7 +2,8 @@
 
 Format: secure://<resource_type>/<folder>/<uid>/<kind>/<name>.<ext>
   e.g.  secure://image/blood_connect_private/AbC123/id_front/5f3c....jpg
-        secure://raw/blood_connect_private/AbC123/brf/9a1e....pdf
+        secure://image/blood_connect_private/AbC123/brf/9a1e....jpg
+        secure://raw/blood_connect_private/AbC123/brf/9a1e....pdf  (legacy PDF BRF)
 
 Images: Cloudinary public_id is the path without the extension and the
 extension is the format. Raw files (PDF): public_id includes the extension.
@@ -16,11 +17,17 @@ from typing import Optional
 
 SCHEME = "secure://"
 
-# Upload kinds: resource type and allowed extensions.
+# Upload kinds: resource type and allowed extensions for new uploads.
 KINDS = {
     "id_front": ("image", ("jpg", "png")),
     "id_back": ("image", ("jpg", "png")),
-    "brf": ("raw", ("pdf",)),
+    "brf": ("image", ("jpg", "png")),
+}
+
+# Older formats that can still be viewed but are no longer accepted as uploads
+# (Blood Request Forms were PDFs before they became photos).
+LEGACY_KINDS = {
+    "brf": (("raw", ("pdf",)),),
 }
 
 _SEGMENT = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -76,12 +83,13 @@ def parse_ref(value: object, folder: str) -> Optional[SecureRef]:
     resource_type, ref_folder, uid, kind, name = parts
     if ref_folder != folder or kind not in KINDS:
         return None
-    expected_type, extensions = KINDS[kind]
-    if resource_type != expected_type:
-        return None
     if not _SEGMENT.match(uid):
         return None
     match = _NAME.match(name)
-    if not match or match.group(1) not in extensions:
+    if not match:
+        return None
+    formats = (KINDS[kind],) + LEGACY_KINDS.get(kind, ())
+    if not any(resource_type == expected_type and match.group(1) in extensions
+               for expected_type, extensions in formats):
         return None
     return SecureRef(resource_type, ref_folder, uid, kind, name)

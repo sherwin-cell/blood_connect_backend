@@ -18,6 +18,10 @@ class RequestStatus:
     MATCHED = "matched"
     # PRC confirmed blood is ready for release (Step 4); still open.
     READY_FOR_PICKUP = "ready_for_pickup"
+    # The requester asked to cancel; PRC is reviewing (Official Workflow
+    # §2.3). cancellationRequest.previousStatus holds the status to restore
+    # if PRC declines. Becomes cancelled only after PRC confirms.
+    CANCELLATION_REQUESTED = "cancellation_requested"
     FULFILLED = "fulfilled"
     CANCELLED = "cancelled"
     REJECTED = "rejected"
@@ -41,6 +45,9 @@ class DonorStatus:
     PENDING = "pending"
     APPROVED = "approved"
     REJECTED = "rejected"
+    # Donor application cancellation (Official Workflow §3.2, W12).
+    CANCELLATION_REQUESTED = "cancellation_requested"
+    CANCELLED = "cancelled"
 
 
 class IdVerificationStatus:
@@ -63,6 +70,17 @@ class NotificationType:
 
     DONOR_APPLICATION_APPROVED = "donor_application_approved"
     DONOR_APPLICATION_REJECTED = "donor_application_rejected"
+    # PRC decided the applicant's cancellation request (W12).
+    DONOR_CANCELLATION_APPROVED = "donor_cancellation_approved"
+    DONOR_CANCELLATION_DECLINED = "donor_cancellation_declined"
+    # PRC decided an active donor's request to stop being a donor.
+    DONOR_WITHDRAWAL_APPROVED = "donor_withdrawal_approved"
+    DONOR_WITHDRAWAL_DECLINED = "donor_withdrawal_declined"
+    DONATION_RECORDED = "donation_recorded"
+    OFFER_NOT_USED = "offer_not_used"
+    DONOR_SCREENING_RESULT = "donor_screening_result"
+    # Day-before reminder for a confirmed appointment (appointments/reminders.py).
+    DONOR_APPOINTMENT_REMINDER = "donor_appointment_reminder"
     DONOR_APPOINTMENT = "donor_appointment"
     ID_VERIFICATION_APPROVED = "id_verification_approved"
     ID_VERIFICATION_REJECTED = "id_verification_rejected"
@@ -71,7 +89,9 @@ class NotificationType:
     REQUEST_APPROVED = "request_approved"
     REQUEST_REJECTED = "request_rejected"
     REQUEST_FULFILLED = "request_fulfilled"
-    REQUEST_EXPIRED = "request_expired"  # set by jobs/request_expiration.py
+    # Legacy: requests expired by the removed expiration job. Nothing sets
+    # status=expired now (Official Workflow section 2.3).
+    REQUEST_EXPIRED = "request_expired"
     # The requester's cancellation request after PRC committed blood (X2).
     REQUEST_CANCELLATION_APPROVED = "request_cancellation_approved"
     REQUEST_CANCELLATION_DECLINED = "request_cancellation_declined"
@@ -84,6 +104,8 @@ class NotificationType:
     REQUEST_PICKUP_EXTENDED = "request_pickup_extended"
     REQUEST_UNITS_RELEASED = "request_units_released"
     REQUEST_STOCK_RETURNED = "request_stock_returned"
+    # PRC took back Ready for Pickup after the requester did not show up.
+    REQUEST_NO_LONGER_READY = "request_no_longer_ready"
 
     OFFER_RECEIVED = "offer_received"  # to requester
     OFFER_CONFIRMED_FOR_REQUESTER = "offer_confirmed_for_requester"

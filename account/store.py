@@ -15,6 +15,7 @@ IN_PROGRESS_REQUESTS = (
     RequestStatus.APPROVED,
     RequestStatus.ACTIVE,
     RequestStatus.MATCHED,
+    RequestStatus.CANCELLATION_REQUESTED,
 )
 
 BATCH_LIMIT = 400
@@ -143,7 +144,14 @@ class FirestoreAccountStore:
         by_user = {
             "idVerificationsLegacy": ("id_verifications", "userId"),
             "faceVerificationAttempts": ("face_verification_attempts", "userId"),
-            "faceVerificationQuota": ("face_verification_quota", "userId"),
+            "faceVerificationLockout": ("face_verification_lockout", "userId"),
+            "idCheckLockout": ("id_check_lockout", "userId"),
+            # The backend's trusted ID-check result (id_check_results/{uid}).
+            "idCheckResults": ("id_check_results", "userId"),
+            # Legacy: the replaced 5-per-24h ID-check limit (no longer written).
+            "idCheckQuota": ("id_check_quota", "userId"),
+            # Frees the account's government ID for a future account.
+            "idRegistry": ("id_registry", "userId"),
             "notifications": ("notifications", "userId"),
         }
         for name, (collection, field) in by_user.items():

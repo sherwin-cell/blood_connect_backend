@@ -136,9 +136,59 @@ def quantities(request: dict, offers: list) -> dict:
     }
 
 
-def accepting_offers(status: str, q: dict) -> bool:
-    """request_summaries.acceptingOffers: open to donors and units still needed."""
-    return norm(status) in ACCEPTING and q["stillNeeded"] > 0
+# --- Donor matching authorization (Official Workflow §2.2 B, §4.1 #4) ------
+#
+# blood_requests/{id}.donorMatching = {
+#     status: "not_authorized" | "authorized",
+#     units, note, authorizedBy, authorizedAt, updatedAt   (when authorized)
+# }
+# Approving a request no longer opens it to donors: PRC first checks its
+# stock, then may authorize donor matching for the outstanding units.
+# Requests approved before this field existed have no donorMatching and
+# stay open to donors as they were (legacy).
+
+MATCHING_AUTHORIZED = "authorized"
+MATCHING_NOT_AUTHORIZED = "not_authorized"
+
+
+def matching_authorized(request: dict) -> bool:
+    """True once PRC authorized donor matching (or for legacy requests)."""
+    matching = request.get("donorMatching")
+    if not isinstance(matching, dict):
+        return True
+    return norm(matching.get("status")) == MATCHING_AUTHORIZED
+
+
+def authorized_units(request: dict):
+    """The units PRC authorized donor matching for, or None (no limit:
+    legacy requests, or not authorized)."""
+    matching = request.get("donorMatching")
+    if not isinstance(matching, dict) or norm(matching.get("status")) != MATCHING_AUTHORIZED:
+        return None
+    units = matching.get("units")
+    return units if isinstance(units, int) and not isinstance(units, bool) and units > 0 else None
+
+
+def donor_facing_units(request: dict, q: dict) -> int:
+    """Units donors are asked for: the outstanding units, capped at what PRC
+    authorized (request_summaries.outstandingUnits)."""
+    cap = authorized_units(request)
+    return q["outstanding"] if cap is None else min(cap, q["outstanding"])
+
+
+def donor_units_wanted(request: dict, q: dict) -> int:
+    """Units still wanted from new donors: 0 until matching is authorized."""
+    if not matching_authorized(request):
+        return 0
+    return max(0, donor_facing_units(request, q) - q["coverage"])
+
+
+def accepting_offers(status: str, q: dict, request: dict = None) -> bool:
+    """request_summaries.acceptingOffers: open to donors, matching authorized
+    and units still wanted. Without `request` only the quantities count (the
+    shared fulfillment_cases.json table)."""
+    wanted = q["stillNeeded"] if request is None else donor_units_wanted(request, q)
+    return norm(status) in ACCEPTING and wanted > 0
 
 
 def reservation_limits(request: dict, offers: list) -> tuple[int, int]:

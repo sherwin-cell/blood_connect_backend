@@ -6,13 +6,14 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from jobs.request_expiration import expiration_updates
 from notifications import content, events
 from notifications.constants import PH_TZ
 from notifications.events import Kind, detect
 from prc_stock.model import (
     accepting_offers,
     covered_by_prc_stock,
+    donor_units_wanted,
+    matching_authorized,
     has_committed_blood,
     outstanding_units,
     quantities,
@@ -99,12 +100,34 @@ class StockNoticeLimits(unittest.TestCase):
                             [{"id": "a", "status": "approved"}, {"id": "b", "status": "donated"}])
         self.assertFalse(covered.summary_update["acceptingOffers"])
 
-    def test_pending_approval_publishes_accepting_offers(self):
+    def test_pending_approval_waits_for_matching_authorization(self):
+        # Official Workflow §2.2 B: approving with PRC stock does not open the
+        # rest to donors; PRC authorizes donor matching separately.
         plan = self.plan(open_request(status="pending"), 1)
         self.assertTrue(plan.approve)
+        self.assertEqual(plan.request_update["donorMatching"], {"status": "not_authorized"})
         self.assertEqual(plan.summary["outstandingUnits"], 2)
-        self.assertTrue(plan.summary["acceptingOffers"])
+        self.assertFalse(plan.summary["acceptingOffers"])
         self.assertEqual(plan.request_update["fulfillmentRevision"], 1)
+
+    def test_authorized_matching_caps_the_units_donors_see(self):
+        authorized = {"donorMatching": {"status": "authorized", "units": 1}}
+        plan = self.plan(open_request(**authorized), 1)
+        # N 3, S 1: 2 outstanding, but PRC authorized donors for 1.
+        self.assertEqual(plan.summary_update["outstandingUnits"], 1)
+        self.assertTrue(plan.summary_update["acceptingOffers"])
+        not_yet = self.plan(open_request(donorMatching={"status": "not_authorized"}), 1)
+        self.assertFalse(not_yet.summary_update["acceptingOffers"])
+
+    def test_matching_helpers(self):
+        q = {"outstanding": 2, "coverage": 1, "stillNeeded": 1}
+        self.assertTrue(matching_authorized({}))  # legacy request
+        self.assertFalse(matching_authorized({"donorMatching": {"status": "not_authorized"}}))
+        self.assertEqual(donor_units_wanted({"donorMatching": {"status": "not_authorized"}}, q), 0)
+        self.assertEqual(donor_units_wanted({"donorMatching": {"status": "authorized", "units": 3}}, q), 1)
+        self.assertEqual(donor_units_wanted({"donorMatching": {"status": "authorized", "units": 1}}, q), 0)
+        self.assertFalse(accepting_offers("active", q, {"donorMatching": {"status": "not_authorized"}}))
+        self.assertTrue(accepting_offers("active", q, {}))
 
 
 TODAY = date(2026, 11, 26)
@@ -116,15 +139,15 @@ def overdue(**extra):
             **extra}
 
 
-class ExpirationSkipsCommittedBlood(unittest.TestCase):
-    def test_uncommitted_request_still_expires(self):
-        self.assertIsNotNone(expiration_updates(overdue(), True, NOW, TS, []))
-        self.assertIsNotNone(expiration_updates(overdue(), True, NOW, TS, [
+class CommittedBlood(unittest.TestCase):
+    def test_uncommitted_request(self):
+        self.assertFalse(has_committed_blood(overdue(), []))
+        self.assertFalse(has_committed_blood(overdue(), [
             {"id": "p", "status": "pending"}, {"id": "w", "status": "withdrawn"},
             {"id": "x", "status": "rejected"}]))
         # Notice log alone, zero reservation: nothing committed.
-        self.assertIsNotNone(expiration_updates(
-            overdue(prcStock={"reservedUnits": 0}, prcStockNotices=[{"reservedUnits": 1}]), True, NOW, TS))
+        self.assertFalse(has_committed_blood(
+            overdue(prcStock={"reservedUnits": 0}, prcStockNotices=[{"reservedUnits": 1}]), []))
 
     def test_each_commitment_is_skipped(self):
         cases = {
@@ -138,7 +161,6 @@ class ExpirationSkipsCommittedBlood(unittest.TestCase):
         for name, (request, offers) in cases.items():
             with self.subTest(name):
                 self.assertTrue(has_committed_blood(request, offers))
-                self.assertIsNone(expiration_updates(request, True, NOW, TS, offers))
 
     def test_ready_for_pickup_is_committed(self):
         self.assertTrue(has_committed_blood({"status": "ready_for_pickup"}, []))
@@ -186,6 +208,25 @@ class FulfillmentLogEvents(unittest.TestCase):
         self.assertEqual(intents, [])
 
 
+class NoLongerReady(unittest.TestCase):
+    ids = {"requestId": "req1"}
+
+    def test_only_a_no_show_is_told_to_the_requester(self):
+        before = {"status": "ready_for_pickup", "fulfillmentLog": []}
+        no_show = {"status": "active",
+                   "fulfillmentLog": [entry("u1", "unready", fromStock=1, noShow=True)]}
+        other = {"status": "active", "fulfillmentLog": [entry("u2", "unready", fromStock=1)]}
+        self.assertEqual([i.ids["entryType"] for i in detect(events.REQUESTS, self.ids, before, no_show)
+                          if i.kind == Kind.REQUEST_FULFILLMENT_LOGGED], ["unready"])
+        self.assertEqual([i for i in detect(events.REQUESTS, self.ids, before, other)
+                          if i.kind == Kind.REQUEST_FULFILLMENT_LOGGED], [])
+
+    def test_wording(self):
+        title, message = content.request_no_longer_ready({"bloodType": "A+"}, {})
+        self.assertEqual(title, "Blood no longer ready for pickup")
+        self.assertIn("Please wait for a new Ready for Pickup notice", message)
+
+
 class Wording(unittest.TestCase):
     def test_ready_for_pickup_shows_units_deadline_and_instructions(self):
         ready_at = datetime(2026, 11, 27, 1, 30, tzinfo=timezone.utc)  # 9:30 AM PH
@@ -197,6 +238,17 @@ class Wording(unittest.TestCase):
         self.assertEqual(title, "Blood ready for pickup")
         self.assertEqual(message, "2 units of O+ are ready at PRC Sorsogon. Pick up by Nov 27, 9:30 PM. "
                                   "Blood bank desk.")
+
+    def test_partly_ready_says_the_rest_is_still_coming(self):
+        ready_at = datetime(2026, 11, 27, 1, 30, tzinfo=timezone.utc)  # 9:30 AM PH
+        request = {"bloodType": "A+", "unitsRequired": 2, "prcStock": {"reservedUnits": 1},
+                   "pickup": {"fromStock": 1, "readyAt": ready_at, "windowHours": 12}}
+        _, message = content.request_ready_for_pickup(request, entry("e1", "ready", fromStock=1))
+        self.assertEqual(message, "1 unit of A+ is ready at PRC Sorsogon. Pick up by Nov 27, 9:30 PM. "
+                                  "The other 1 unit is still being arranged; you will be notified when ready.")
+        request["unitsRequired"] = 3
+        _, message = content.request_ready_for_pickup(request, entry("e1", "ready", fromStock=1))
+        self.assertIn("The other 2 units are still being arranged", message)
 
     def test_ready_processed_after_the_pickup_closed_still_reads_well(self):
         _, message = content.request_ready_for_pickup(

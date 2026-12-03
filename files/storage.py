@@ -80,7 +80,9 @@ class PrivateCloudinary:
 
     def download(self, ref: SecureRef, max_bytes: int) -> bytes:
         """Fetch a private asset server-side (face matching reads the ID photo)."""
-        url = self.signed_url(ref, 60)
+        # Generous TTL: the URL is used at once, server-side only, but a slow
+        # connection must not let it expire before Cloudinary receives it.
+        url = self.signed_url(ref, 300)
         try:
             with requests.get(url, timeout=HTTP_TIMEOUT_SECONDS, stream=True) as response:
                 if response.status_code != 200:

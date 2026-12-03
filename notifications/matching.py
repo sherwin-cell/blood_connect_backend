@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Iterable, Optional
 
-from .constants import DonorStatus
+from .constants import PH_TZ, DonorStatus
 
 _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 
@@ -97,8 +97,30 @@ def is_donor_eligible(donor: dict, today: date) -> bool:
         return False
     if donor.get("isAvailableForDonation") is not True:
         return False
+    # The donor paused donating, or asked PRC to stop being a donor.
+    if donor_paused(donor, today):
+        return False
+    withdrawal = donor.get("withdrawalRequest")
+    if isinstance(withdrawal, dict) and str(withdrawal.get("status") or "").strip().lower() == "pending":
+        return False
     next_date = next_eligible_date(donor)
     return next_date is not None and today >= next_date
+
+
+def donor_paused(donor: dict, today: date) -> bool:
+    """donors/{uid}.donorPause: paused with no end date, or an end date
+    after today (Philippine date)."""
+    pause = donor.get("donorPause")
+    if not isinstance(pause, dict) or pause.get("paused") is not True:
+        return False
+    until = pause.get("until")
+    if until is None:
+        return True
+    try:
+        until_date = until.astimezone(PH_TZ).date() if hasattr(until, "astimezone") else None
+    except (TypeError, ValueError):
+        until_date = None
+    return until_date is None or until_date > today
 
 
 def location_matches(request: Location, donor: Location) -> bool:
@@ -140,6 +162,36 @@ def select_donors(
             continue
         selected.append(candidate)
         seen_users.add(candidate.user_id)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def select_donation_owners(*, request: dict, requester_id: str, donations: Iterable[dict],
+                           donors: dict, limit: int) -> list[str]:
+    """Donation-first matching (Official Workflow §4.1-§4.3): the user ids to
+    alert about an approved request are the owners of a donation PRC
+    confirmed available with the request's blood type (PRC-confirmed type).
+    The blood is already at PRC, so neither the donor's location nor their
+    rest period matters. Withdrawn donors, donors asking to stop, and the
+    requester are skipped. `donors` maps user id -> donors/{id} data."""
+    wanted = normalize_blood_type(request.get("bloodType"))
+    selected = []
+    for donation in donations:
+        if str(donation.get("availabilityStatus") or "").strip().lower() != "available":
+            continue
+        if normalize_blood_type(donation.get("confirmedBloodType")) != wanted or not wanted:
+            continue
+        uid = donation.get("userId") or donation.get("donorId")
+        if not uid or uid == requester_id or uid in selected:
+            continue
+        donor = donors.get(uid) or {}
+        if str(donor.get("donorActivationStatus") or "").strip().lower() == "withdrawn":
+            continue
+        withdrawal = donor.get("withdrawalRequest")
+        if isinstance(withdrawal, dict) and str(withdrawal.get("status") or "").strip().lower() == "pending":
+            continue
+        selected.append(uid)
         if len(selected) >= limit:
             break
     return selected

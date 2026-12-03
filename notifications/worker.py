@@ -18,6 +18,7 @@ announced.
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 import queue
 import threading
 from dataclasses import dataclass
@@ -42,9 +43,12 @@ from .constants import (
 from .delivery import Delivery, send_announcement
 from .donor_code import assign_donor_code
 from .events import Intent, Kind
-from .matching import DonorCandidate, Location, blood_type_matches, is_donor_eligible, select_donors
+from . import matched_donors
+from .matching import select_donation_owners
 from .outbox import COLLECTION as NOTIFICATIONS, PUSH_PENDING, Outbox
-from prc_stock.model import covered_by_prc_stock
+from . import request_cleanup
+from prc_stock.model import OPEN as OPEN_REQUEST_STATUSES, covered_by_prc_stock, is_archived, matching_authorized
+from request_numbers.request_number import RequestNumberService, has_request_number
 
 log = logging.getLogger(__name__)
 
@@ -94,6 +98,15 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _created_order(change) -> float:
+    """Sort key: the document's createdAt (seconds), unknown dates last."""
+    value = (change.document.to_dict() or {}).get("createdAt")
+    if isinstance(value, datetime):
+        aware = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return aware.timestamp()
+    return float("inf")
+
+
 def _parent_id(reference) -> str:
     """Id of the document that owns a subcollection document."""
     return reference.parent.parent.id
@@ -105,6 +118,8 @@ class NotificationWorker:
         self._settings = settings or Settings.from_env()
         self._outbox = Outbox(db)
         self._delivery = Delivery(db)
+        # BR-YYYY-NNNNNN for every request that has none (request_numbers/).
+        self._request_numbers = RequestNumberService(db)
 
         self._changes: "queue.Queue[_Change]" = queue.Queue()
         self._pushes: "queue.Queue[tuple[str, dict]]" = queue.Queue()
@@ -116,6 +131,8 @@ class NotificationWorker:
         self._watches: list[_Watch] = []
         # Last seen version of each document, per listener.
         self._cache: dict[str, dict[str, dict]] = {}
+        # Requests whose Matched Donors projection was rebuilt since start.
+        self._matched_synced: set[str] = set()
 
         self._catchup_since = _utcnow()
         self._last_heartbeat: Optional[datetime] = None
@@ -142,6 +159,20 @@ class NotificationWorker:
         for watch in self._watches:
             watch.since = self._catchup_since
             self._start_watch(watch)
+
+        # Requests deleted while the worker was down: remove their donor
+        # summaries and close their open offers (request_cleanup.py).
+        self._run_in_background(lambda: request_cleanup.sweep_orphans(self._db), "orphan-sweep")
+
+    def _run_in_background(self, task, name: str) -> None:
+        def run():
+            try:
+                task()
+            except Exception:
+                self._stats["errors"] += 1
+                log.exception("Background task %s failed", name)
+
+        threading.Thread(target=run, name=name, daemon=True).start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -233,11 +264,23 @@ class NotificationWorker:
         def callback(_docs, changes, _read_time):
             initial = state["initial"]
             state["initial"] = False
+            if initial:
+                # Oldest first, so requests that still need a request number
+                # are numbered in the order they were created.
+                changes = sorted(changes, key=_created_order)
             for change in changes:
                 snapshot = change.document
                 path = snapshot.reference.path
                 if change.type.name == "REMOVED":
                     cache.pop(path, None)
+                    if collection == events.REQUESTS:
+                        # Deleted outside the portal: donors must not keep
+                        # seeing it (summary and open offers are cleaned).
+                        request_id = snapshot.reference.id
+                        self._run_in_background(
+                            lambda: request_cleanup.cleanup_deleted_request(self._db, request_id),
+                            f"cleanup-{request_id}",
+                        )
                     continue
                 after = snapshot.to_dict() or {}
                 before = cache.get(path)
@@ -318,6 +361,8 @@ class NotificationWorker:
             except queue.Empty:
                 continue
             self._stats["changes"] += 1
+            self._ensure_request_number(change)
+            self._sync_matched_donors(change)
             try:
                 for intent in events.detect(
                     change.collection, change.ids, change.before, change.after
@@ -328,6 +373,43 @@ class NotificationWorker:
             except Exception:
                 self._stats["errors"] += 1
                 log.exception("Could not process change %s", change.ids)
+
+    def _ensure_request_number(self, change: _Change) -> None:
+        """Give a blood request its BR-YYYY-NNNNNN number if it has none.
+
+        Writing the number triggers one more change for the same request,
+        which then already has it, so this never loops. A failure is logged
+        and retried the next time the request changes or the worker starts;
+        it never blocks the request's notifications.
+        """
+        if change.collection != events.REQUESTS or has_request_number(change.after):
+            return
+        try:
+            self._request_numbers.assign(change.ids["requestId"])
+        except Exception:
+            self._stats["errors"] += 1
+            log.exception("Could not assign a request number to %s", change.ids)
+
+    def _sync_matched_donors(self, change: _Change) -> None:
+        """Keep blood_requests/{id}.matchedDonors in step with its offers (W21).
+
+        The first snapshot after start rebuilds every request that has offers
+        once (a backfill); after that every offer change rebuilds its request.
+        A failure is logged and retried on the request's next offer change.
+        """
+        if change.collection != events.OFFERS:
+            return
+        request_id = change.ids["requestId"]
+        if change.initial and change.before == change.after and request_id in self._matched_synced:
+            return
+        if change.initial and change.before is None and request_id in self._matched_synced:
+            return
+        try:
+            matched_donors.sync(self._db, request_id)
+            self._matched_synced.add(request_id)
+        except Exception:
+            self._stats["errors"] += 1
+            log.exception("Could not update Matched Donors for %s", change.ids)
 
     def _is_stale(self, change: _Change, intent: Intent) -> bool:
         """Skip history: unseen documents in an initial snapshot, before the window."""
@@ -354,6 +436,9 @@ class NotificationWorker:
         handler = {
             Kind.DONOR_APPLICATION_REVIEWED: self._donor_application_reviewed,
             Kind.DONOR_APPOINTMENT_CHANGED: self._donor_appointment_changed,
+            Kind.DONOR_CANCELLATION_DECIDED: self._donor_cancellation_decided,
+            Kind.DONOR_WITHDRAWAL_DECIDED: self._donor_withdrawal_decided,
+            Kind.DONOR_VISIT_RECORDED: self._donor_visit_recorded,
             Kind.ID_VERIFICATION_REVIEWED: self._id_verification_reviewed,
             Kind.REQUEST_SUBMITTED: self._request_submitted,
             Kind.REQUEST_APPROVED: self._request_approved,
@@ -362,11 +447,13 @@ class NotificationWorker:
             Kind.REQUEST_CANCELLED: self._request_closed,
             Kind.REQUEST_EXPIRED: self._request_closed,
             Kind.REQUEST_CANCELLATION_DECLINED: self._request_cancellation_declined,
+            Kind.DONOR_MATCHING_AUTHORIZED: self._donor_matching_authorized,
             Kind.REQUEST_FULFILLMENT_LOGGED: self._request_fulfillment_logged,
             Kind.OFFER_CREATED: self._offer_created,
             Kind.OFFER_APPROVED: self._offer_approved,
             Kind.OFFER_REJECTED: self._offer_rejected,
             Kind.OFFER_DONATED: self._offer_donated,
+            Kind.OFFER_NOT_USED: self._offer_not_used,
             Kind.CHAT_MESSAGE: self._chat_message,
             Kind.ANNOUNCEMENT_PUBLISHED: self._announcement_published,
         }.get(intent.kind)
@@ -385,8 +472,37 @@ class NotificationWorker:
         self._notify(user_id, notification_type, intent,
                      content.donor_application(status), Route.ACTIVITY)
 
+    def _donor_cancellation_decided(self, intent: Intent) -> None:
+        decision = intent.ids["decision"]
+        notification_type = (T.DONOR_CANCELLATION_APPROVED if decision == "approved"
+                             else T.DONOR_CANCELLATION_DECLINED)
+        user_id = intent.data.get("userId") or intent.ids["donorId"]
+        self._notify(user_id, notification_type, intent,
+                     content.donor_cancellation(intent.data, decision), Route.ACTIVITY)
+
+    def _donor_withdrawal_decided(self, intent: Intent) -> None:
+        decision = intent.ids["decision"]
+        notification_type = (T.DONOR_WITHDRAWAL_APPROVED if decision == "approved"
+                             else T.DONOR_WITHDRAWAL_DECLINED)
+        user_id = intent.data.get("userId") or intent.ids["donorId"]
+        self._notify(user_id, notification_type, intent,
+                     content.donor_withdrawal(intent.data, decision), Route.ACTIVITY)
+
+    def _donor_visit_recorded(self, intent: Intent) -> None:
+        result = intent.ids["result"]
+        notification_type = T.DONATION_RECORDED if result == "eligible" else T.DONOR_SCREENING_RESULT
+        user_id = intent.data.get("userId") or intent.ids["donorId"]
+        self._notify(user_id, notification_type, intent,
+                     content.donor_visit(intent.data, result), Route.ACTIVITY)
+
     def _donor_appointment_changed(self, intent: Intent) -> None:
         user_id = intent.data.get("userId") or intent.ids["donorId"]
+        appointment = intent.data.get("appointment") or {}
+        # The donor did this themselves (booked, or cancelled their own
+        # booking): the app already confirmed it on screen.
+        status = str(intent.data.get("appointmentStatus") or "").strip().lower()
+        if status == "requested" or (status == "cancelled" and appointment.get("cancelledBy") == intent.ids["donorId"]):
+            return
         self._notify(user_id, T.DONOR_APPOINTMENT, intent,
                      content.donor_appointment(intent.data), Route.ACTIVITY)
 
@@ -426,6 +542,22 @@ class NotificationWorker:
         self._notify(self._requester_id(intent.data), T.REQUEST_APPROVED, intent,
                      content.request_approved(intent.data), Route.REQUEST_OFFERS,
                      requestId=request_id)
+        if not matching_authorized(intent.data):
+            # Official Workflow §2.2 B: donors are alerted when PRC authorizes
+            # donor matching (DONOR_MATCHING_AUTHORIZED), not on approval.
+            log.info("Request %s approved; donor matching not authorized yet", request_id)
+            return
+        self._alert_matching_donors(intent, request_id)
+
+    def _donor_matching_authorized(self, intent: Intent) -> None:
+        request_id = intent.ids["requestId"]
+        data = intent.data
+        if is_archived(data) or str(data.get("status") or "").strip().lower() not in OPEN_REQUEST_STATUSES:
+            log.info("Request %s is no longer open; donors not alerted", request_id)
+            return
+        self._alert_matching_donors(intent, request_id)
+
+    def _alert_matching_donors(self, intent: Intent, request_id: str) -> None:
         donors = self._matching_donors(intent.data)
         for donor in donors:
             self._notify(donor.user_id, T.REQUEST_OPEN, intent,
@@ -462,6 +594,8 @@ class NotificationWorker:
                          lambda: content.request_units_released(request, entry)),
             "returned_to_stock": (T.REQUEST_STOCK_RETURNED,
                                   lambda: content.request_stock_returned(request, entry)),
+            "unready": (T.REQUEST_NO_LONGER_READY,
+                        lambda: content.request_no_longer_ready(request, entry)),
         }[intent.ids["entryType"]]
         self._notify(self._requester_id(request), notification_type, intent, text(),
                      Route.ACTIVITY, requestId=intent.ids["requestId"])
@@ -551,52 +685,35 @@ class NotificationWorker:
             log.info("Closed pending offer %s/%s of a cancelled request", request_id, offer_id)
         return closed
 
-    def _matching_donors(self, request: dict) -> list[DonorCandidate]:
+    def _matching_donors(self, request: dict) -> list:
+        """Donors to alert (Official Workflow §4.1-§4.3, donation-first): the
+        owners of a donation PRC confirmed available with the request's
+        blood type. Each item has a `user_id`."""
         requester_id = self._requester_id(request) or ""
-        profile = self._db.collection("users").document(requester_id).get() if requester_id else None
-        requester_location = Location.from_profile(profile.to_dict() if profile and profile.exists else None)
-        if not requester_location.is_known:
-            log.info("Request from %s has no location; donors not alerted", requester_id)
-            return []
-
-        today = datetime.now(PH_TZ).date()
-        pre_filtered = []
-        for snapshot in (
-            self._db.collection("donors")
-            .where(filter=FieldFilter("donorStatus", "==", DonorStatus.APPROVED))
+        donations = [
+            snapshot.to_dict() or {}
+            for snapshot in self._db.collection("donations")
+            .where(filter=FieldFilter("availabilityStatus", "==", "available"))
             .stream()
-        ):
-            donor = snapshot.to_dict() or {}
-            if blood_type_matches(request.get("bloodType"), donor.get("bloodType")) and \
-                    is_donor_eligible(donor, today):
-                pre_filtered.append((snapshot.id, donor))
-
-        if not pre_filtered:
-            return []
-
-        user_ids = [donor.get("userId") or donor_id for donor_id, donor in pre_filtered]
-        profiles = {
-            snapshot.id: snapshot.to_dict()
+        ]
+        owner_ids = {d.get("userId") or d.get("donorId") for d in donations} - {None, ""}
+        donors = {
+            snapshot.id: snapshot.to_dict() or {}
             for snapshot in self._db.get_all(
-                [self._db.collection("users").document(uid) for uid in set(user_ids)]
+                [self._db.collection("donors").document(uid) for uid in owner_ids]
             )
             if snapshot.exists
-        }
-        candidates = [
-            DonorCandidate(donor_id, uid, donor, Location.from_profile(profiles.get(uid)))
-            for (donor_id, donor), uid in zip(pre_filtered, user_ids)
-        ]
-        selected = select_donors(
+        } if owner_ids else {}
+        selected = select_donation_owners(
             request=request,
             requester_id=requester_id,
-            requester_location=requester_location,
-            candidates=candidates,
-            today=today,
+            donations=donations,
+            donors=donors,
             limit=self._settings.max_fanout,
         )
-        log.info("Alerting %d matching donor(s) about a %s request",
+        log.info("Alerting %d donor(s) with available %s donations",
                  len(selected), request.get("bloodType"))
-        return selected
+        return [SimpleNamespace(user_id=uid) for uid in selected]
 
     # --- offers ------------------------------------------------------------
 
@@ -634,6 +751,11 @@ class NotificationWorker:
     def _offer_rejected(self, intent: Intent) -> None:
         self._notify(intent.data.get("donorId"), T.OFFER_REJECTED, intent,
                      content.offer_rejected(intent.data), Route.MY_OFFERS,
+                     requestId=intent.ids["requestId"], offerId=intent.ids["offerId"])
+
+    def _offer_not_used(self, intent: Intent) -> None:
+        self._notify(intent.data.get("donorId"), T.OFFER_NOT_USED, intent,
+                     content.offer_not_used(intent.data), Route.MY_OFFERS,
                      requestId=intent.ids["requestId"], offerId=intent.ids["offerId"])
 
     def _offer_donated(self, intent: Intent) -> None:

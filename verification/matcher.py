@@ -24,6 +24,26 @@ SFACE_MODEL = "face_recognition_sface_2021dec.onnx"
 # Large photos are shrunk before detection; faces stay far above SFace's 112px.
 MAX_DETECTION_SIDE = 1280
 
+# YuNet confidence a detected face needs before it is used. Selfies use a
+# lower cutoff (2026-11-29): real, clearly visible selfie faces scored 0.78 and
+# 0.79 and were refused as "no face". This only decides whether a face is
+# there; whether it is the ID holder is still decided by the SFace match
+# score against FACE_MATCH_THRESHOLD, unchanged. The ID photo keeps 0.8.
+DEFAULT_ID_DETECTION_SCORE = 0.8
+DEFAULT_SELFIE_DETECTION_SCORE = 0.6
+SCORE_COLUMN = 14  # YuNet row: x, y, w, h, 5 landmarks (x, y), score
+
+
+def pick_face(faces, min_score: float):
+    """The subject: the largest detected face whose confidence is at least
+    `min_score` (IDs can carry a small ghost photo), or None."""
+    if faces is None:
+        return None
+    usable = [face for face in faces if float(face[SCORE_COLUMN]) >= min_score]
+    if not usable:
+        return None
+    return max(usable, key=lambda f: float(f[2]) * float(f[3]))
+
 
 @dataclass(frozen=True)
 class MatchResult:
@@ -53,13 +73,25 @@ class FaceMatcher(Protocol):
         Raises NoFaceFound or MatcherError.
         """
 
+    def check_face(self, image: bytes, which: str = "id") -> None:
+        """Return if `image` has a face compare() can use (detected, aligned
+        and embedded the same way); raise NoFaceFound(which) if not, or
+        MatcherError if the detector itself fails."""
+
 
 class OpenCvSFaceMatcher:
     provider = "opencv_sface"
 
-    def __init__(self, models_dir: Path, detection_score_threshold: float = 0.8):
+    def __init__(self, models_dir: Path,
+                 detection_score_threshold: float = DEFAULT_ID_DETECTION_SCORE,
+                 selfie_detection_score_threshold: float = DEFAULT_SELFIE_DETECTION_SCORE):
         self._models_dir = Path(models_dir)
-        self._score_threshold = detection_score_threshold
+        # Per image: the ID photo (also used by check_face) and the selfie.
+        self._min_score = {"id": detection_score_threshold,
+                           "selfie": selfie_detection_score_threshold}
+        # The detector itself keeps candidates a little below the lower
+        # cutoff; pick_face applies the exact cutoff for each image.
+        self._score_threshold = max(min(self._min_score.values()) - 0.05, 0.0)
         self._detector = None
         self._recognizer = None
         # OpenCV detector/recognizer objects are not safe to share across threads.
@@ -102,12 +134,23 @@ class OpenCvSFaceMatcher:
         height, width = image.shape[:2]
         self._detector.setInputSize((width, height))
         _, faces = self._detector.detect(image)
-        if faces is None or len(faces) == 0:
+        face = pick_face(faces, self._min_score.get(which, self._min_score["id"]))
+        if face is None:
             raise NoFaceFound(which)
-        # The largest face is the subject (IDs can carry a small ghost photo).
-        face = max(faces, key=lambda f: float(f[2]) * float(f[3]))
         aligned = self._recognizer.alignCrop(image, face)
         return self._recognizer.feature(aligned)
+
+    def check_face(self, image: bytes, which: str = "id") -> None:
+        """The ID check's "usable face on the ID" test: the very steps compare()
+        runs on the ID photo, so an ID that passes here can be compared later."""
+        with self._lock:
+            self._load()
+            try:
+                self._embedding(image, which)
+            except (NoFaceFound, MatcherError):
+                raise
+            except cv2.error as error:
+                raise MatcherError(f"Face detection failed: {error}") from error
 
     def compare(self, id_image: bytes, selfie_image: bytes) -> MatchResult:
         with self._lock:

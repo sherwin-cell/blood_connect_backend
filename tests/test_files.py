@@ -19,7 +19,9 @@ JPEG = b"\xff\xd8\xff\xe0" + b"0" * 100
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 100
 PDF = b"%PDF-1.7\n" + b"0" * 100
 FRONT = f"secure://image/{FOLDER}/{UID}/id_front/abc123.jpg"
-BRF = f"secure://raw/{FOLDER}/{UID}/brf/def456.pdf"
+# Blood Request Forms are photos now; older requests still hold a PDF.
+BRF = f"secure://image/{FOLDER}/{UID}/brf/ghi789.jpg"
+LEGACY_BRF = f"secure://raw/{FOLDER}/{UID}/brf/def456.pdf"
 
 
 class FakeStorage:
@@ -33,8 +35,7 @@ class FakeStorage:
         if self.fail:
             raise StorageError("down")
         self.uploads.append((uid, kind, extension))
-        resource = "raw" if kind == "brf" else "image"
-        return SecureRef(resource, FOLDER, uid, kind, f"n.{extension}")
+        return SecureRef("image", FOLDER, uid, kind, f"n.{extension}")
 
     def signed_url(self, ref, ttl):
         return f"https://signed.example/{ref.public_id}?ttl={ttl}"
@@ -42,7 +43,7 @@ class FakeStorage:
     def download(self, ref, max_bytes):
         if self.fail:
             raise StorageError("down")
-        return PDF if ref.kind == "brf" else JPEG
+        return PDF if ref.extension == "pdf" else JPEG
 
 
 def make(storage="default", admins=()):
@@ -52,15 +53,16 @@ def make(storage="default", admins=()):
 
 class RefTest(unittest.TestCase):
     def test_round_trip(self):
-        for value in (FRONT, BRF):
+        for value in (FRONT, BRF, LEGACY_BRF):
             ref = parse_ref(value, FOLDER)
             self.assertIsNotNone(ref, value)
             self.assertEqual(str(ref), value)
         self.assertEqual(parse_ref(FRONT, FOLDER).public_id, f"{FOLDER}/{UID}/id_front/abc123")
         self.assertEqual(parse_ref(FRONT, FOLDER).format, "jpg")
-        # Raw files keep the extension in the public id and send no format.
-        self.assertEqual(parse_ref(BRF, FOLDER).public_id, f"{FOLDER}/{UID}/brf/def456.pdf")
-        self.assertEqual(parse_ref(BRF, FOLDER).format, "")
+        self.assertEqual(parse_ref(BRF, FOLDER).format, "jpg")
+        # Raw files (legacy PDF forms) keep the extension in the public id and send no format.
+        self.assertEqual(parse_ref(LEGACY_BRF, FOLDER).public_id, f"{FOLDER}/{UID}/brf/def456.pdf")
+        self.assertEqual(parse_ref(LEGACY_BRF, FOLDER).format, "")
 
     def test_rejects_malformed_or_foreign_refs(self):
         bad = [
@@ -70,6 +72,8 @@ class RefTest(unittest.TestCase):
             f"secure://image/{FOLDER}/{UID}/selfie/a.jpg",
             f"secure://raw/{FOLDER}/{UID}/id_front/a.jpg",
             f"secure://image/{FOLDER}/{UID}/brf/a.pdf",
+            f"secure://raw/{FOLDER}/{UID}/brf/a.jpg",
+            f"secure://raw/{FOLDER}/{UID}/id_front/a.pdf",
             f"secure://image/{FOLDER}/{UID}/id_front/a.gif",
             f"secure://image/{FOLDER}/{UID}/id_front/sub/a.jpg",
             f"secure://image/{FOLDER}/{UID}/id_front/a.b.jpg",
@@ -84,7 +88,7 @@ class RefTest(unittest.TestCase):
 class UploadTest(unittest.TestCase):
     def test_uploads_by_real_file_type(self):
         service = make()
-        cases = [("id_front", JPEG, "jpg"), ("id_back", PNG, "png"), ("brf", PDF, "pdf")]
+        cases = [("id_front", JPEG, "jpg"), ("id_back", PNG, "png"), ("brf", JPEG, "jpg"), ("brf", PNG, "png")]
         for kind, data, extension in cases:
             outcome = service.upload(UID, kind, data)
             self.assertEqual((outcome.status, outcome.code), (200, Code.UPLOADED), kind)
@@ -93,7 +97,7 @@ class UploadTest(unittest.TestCase):
 
     def test_rejects_wrong_type_size_or_kind(self):
         service = make()
-        self.assertEqual(service.upload(UID, "brf", JPEG).code, Code.INVALID_FILE_TYPE)
+        self.assertEqual(service.upload(UID, "brf", PDF).code, Code.INVALID_FILE_TYPE)
         self.assertEqual(service.upload(UID, "id_front", PDF).code, Code.INVALID_FILE_TYPE)
         self.assertEqual(service.upload(UID, "id_front", b"").code, Code.EMPTY_FILE)
         self.assertEqual(service.upload(UID, "selfie", JPEG).code, Code.INVALID_KIND)
@@ -102,8 +106,8 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(service._storage.uploads, [])
 
     def test_not_configured_and_storage_failure(self):
-        self.assertEqual(make(storage=None).upload(UID, "brf", PDF).status, 503)
-        self.assertEqual(make(storage=FakeStorage(fail=True)).upload(UID, "brf", PDF).status, 502)
+        self.assertEqual(make(storage=None).upload(UID, "brf", JPEG).status, 503)
+        self.assertEqual(make(storage=FakeStorage(fail=True)).upload(UID, "brf", JPEG).status, 502)
 
 
 class ViewTest(unittest.TestCase):
@@ -127,10 +131,12 @@ class ViewTest(unittest.TestCase):
 
 class ContentTest(unittest.TestCase):
     def test_admin_gets_bytes_with_media_type(self):
-        outcome, data, media = make(admins={"prc"}).content({"uid": "prc"}, BRF)
+        outcome, data, media = make(admins={"prc"}).content({"uid": "prc"}, LEGACY_BRF)
         self.assertEqual((outcome.status, media), (200, "application/pdf"))
         self.assertTrue(data.startswith(b"%PDF"))
         _, _, media = make().content({"uid": UID}, FRONT)
+        self.assertEqual(media, "image/jpeg")
+        _, _, media = make(admins={"prc"}).content({"uid": "prc"}, BRF)
         self.assertEqual(media, "image/jpeg")
 
     def test_refused_or_failed(self):
@@ -159,30 +165,31 @@ class StorageTest(unittest.TestCase):
         self.assertEqual(query["signature"], CloudinaryUploader.signature(signed, "secret"))
 
     def test_raw_url_has_no_format(self):
-        url = self.storage().signed_url(parse_ref(BRF, FOLDER), 60)
+        url = self.storage().signed_url(parse_ref(LEGACY_BRF, FOLDER), 60)
         self.assertIn("/raw/download", url)
         self.assertNotIn("format=", url)
 
     def test_upload_is_private_with_signed_params(self):
         response = mock.Mock(status_code=200)
         response.json.return_value = {"type": "private",
-                                      "public_id": f"{FOLDER}/{UID}/brf/fixed.pdf"}
+                                      "public_id": f"{FOLDER}/{UID}/brf/fixed"}
         with mock.patch("files.storage.requests.post", return_value=response) as post:
-            ref = self.storage().upload(PDF, UID, "brf", "pdf")
-        self.assertEqual(str(ref), f"secure://raw/{FOLDER}/{UID}/brf/fixed.pdf")
+            ref = self.storage().upload(JPEG, UID, "brf", "jpg")
+        self.assertEqual(str(ref), f"secure://image/{FOLDER}/{UID}/brf/fixed.jpg")
         url = post.call_args.args[0]
         form = post.call_args.kwargs["data"]
-        self.assertEqual(url, "https://api.cloudinary.com/v1_1/cloud/raw/upload")
+        self.assertEqual(url, "https://api.cloudinary.com/v1_1/cloud/image/upload")
+        self.assertEqual(form["format"], "jpg")
         self.assertEqual(form["type"], "private")
         self.assertNotIn("upload_preset", form)
 
     def test_upload_rejects_a_public_result(self):
         response = mock.Mock(status_code=200)
         response.json.return_value = {"type": "upload",
-                                      "public_id": f"{FOLDER}/{UID}/brf/fixed.pdf"}
+                                      "public_id": f"{FOLDER}/{UID}/brf/fixed"}
         with mock.patch("files.storage.requests.post", return_value=response):
             with self.assertRaises(StorageError):
-                self.storage().upload(PDF, UID, "brf", "pdf")
+                self.storage().upload(JPEG, UID, "brf", "jpg")
 
 
 class EndpointTest(unittest.TestCase):
@@ -201,7 +208,7 @@ class EndpointTest(unittest.TestCase):
     def test_upload_and_view(self):
         with mock.patch("auth.auth.verify_id_token", return_value={"uid": UID}):
             upload = self.client.post("/api/files/brf", headers={"Authorization": "Bearer t"},
-                                      files={"file": ("form.pdf", PDF, "application/pdf")})
+                                      files={"file": ("form.jpg", JPEG, "image/jpeg")})
             self.assertEqual(upload.status_code, 200)
             view = self.client.get("/api/files/view", params={"ref": upload.json()["ref"]},
                                    headers={"Authorization": "Bearer t"})
@@ -210,14 +217,14 @@ class EndpointTest(unittest.TestCase):
 
     def test_content_is_inline_and_not_cached(self):
         with mock.patch("auth.auth.verify_id_token", return_value={"uid": UID}):
-            response = self.client.get("/api/files/content", params={"ref": BRF},
+            response = self.client.get("/api/files/content", params={"ref": LEGACY_BRF},
                                        headers={"Authorization": "Bearer t"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["content-type"], "application/pdf")
         self.assertEqual(response.headers["content-disposition"], "inline")
         self.assertEqual(response.headers["cache-control"], "no-store")
         with mock.patch("auth.auth.verify_id_token", return_value={"uid": "intruder"}):
-            refused = self.client.get("/api/files/content", params={"ref": BRF},
+            refused = self.client.get("/api/files/content", params={"ref": LEGACY_BRF},
                                       headers={"Authorization": "Bearer t"})
         self.assertEqual(refused.status_code, 403)
 

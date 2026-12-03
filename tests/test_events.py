@@ -79,6 +79,22 @@ class RequestEvents(unittest.TestCase):
             detect(events.REQUESTS, self.ids, {"status": "approved"}, {"status": "active"}), []
         )
 
+    def test_matching_authorization_is_its_own_event(self):
+        # Official Workflow §2.2 B: donors are alerted when PRC authorizes
+        # donor matching, once; changing the units later is silent.
+        before = {"status": "active", "donorMatching": {"status": "not_authorized"}}
+        after = {"status": "active", "donorMatching": {"status": "authorized", "units": 2, "authorizedAt": T2}}
+        intents = detect(events.REQUESTS, self.ids, before, after)
+        self.assertEqual(kinds(intents), [Kind.DONOR_MATCHING_AUTHORIZED])
+        self.assertEqual(intents[0].key, "req1_matching")
+        self.assertEqual(intents[0].occurred_at, T2)
+        changed = {"status": "active", "donorMatching": {"status": "authorized", "units": 1, "authorizedAt": T2}}
+        self.assertEqual(detect(events.REQUESTS, self.ids, after, changed), [])
+        # Approval that leaves matching unauthorized is only the approval.
+        approved = detect(events.REQUESTS, self.ids, {"status": "pending"},
+                          {"status": "active", "donorMatching": {"status": "not_authorized"}, "updatedAt": T2})
+        self.assertEqual(kinds(approved), [Kind.REQUEST_APPROVED])
+
     def test_matched_is_silent(self):
         self.assertEqual(
             detect(events.REQUESTS, self.ids, {"status": "active"}, {"status": "matched"}), []

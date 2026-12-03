@@ -34,6 +34,12 @@ class Kind:
 
     DONOR_APPLICATION_REVIEWED = "donor_application_reviewed"
     DONOR_APPOINTMENT_CHANGED = "donor_appointment_changed"
+    # PRC confirmed or declined the applicant's cancellation request (W12).
+    DONOR_CANCELLATION_DECIDED = "donor_cancellation_decided"
+    # PRC confirmed or declined an active donor's request to stop donating.
+    DONOR_WITHDRAWAL_DECIDED = "donor_withdrawal_decided"
+    DONOR_VISIT_RECORDED = "donor_visit_recorded"
+    OFFER_NOT_USED = "offer_not_used"
     REQUEST_SUBMITTED = "request_submitted"
     REQUEST_APPROVED = "request_approved"
     REQUEST_REJECTED = "request_rejected"
@@ -41,6 +47,8 @@ class Kind:
     REQUEST_CANCELLED = "request_cancelled"
     REQUEST_EXPIRED = "request_expired"
     REQUEST_CANCELLATION_DECLINED = "request_cancellation_declined"
+    # PRC authorized donor matching for the outstanding units (§2.2 B).
+    DONOR_MATCHING_AUTHORIZED = "donor_matching_authorized"
     # Step 4: one per new fulfillmentLog entry the requester should hear about.
     REQUEST_FULFILLMENT_LOGGED = "request_fulfillment_logged"
     OFFER_CREATED = "offer_created"
@@ -111,12 +119,93 @@ def _appointment_key(data: Optional[dict]) -> str:
     )
 
 
+def _donor_cancellation(data: Optional[dict]) -> dict:
+    value = (data or {}).get("cancellationRequest")
+    return value if isinstance(value, dict) else {}
+
+
+def _detect_donor_cancellation(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
+    """PRC decided the applicant's cancellation request (approved: the
+    application is cancelled; declined: it is open again). Each decision adds
+    a cancellationHistory entry, so the history length keys this decision."""
+    decision = norm(_donor_cancellation(after).get("status"))
+    if decision not in ("approved", "declined"):
+        return []
+    if before is not None and norm(_donor_cancellation(before).get("status")) == decision:
+        return []  # unrelated edit after the decision
+    history = after.get("cancellationHistory")
+    count = len(history) if isinstance(history, list) else 0
+    return [
+        Intent(
+            kind=Kind.DONOR_CANCELLATION_DECIDED,
+            key=f"{ids['donorId']}_{count}",
+            occurred_at=first_time(_donor_cancellation(after), "decidedAt") or first_time(after, "updatedAt"),
+            data=after,
+            ids={**ids, "decision": decision},
+        )
+    ]
+
+
+def _withdrawal(data: Optional[dict]) -> dict:
+    value = (data or {}).get("withdrawalRequest")
+    return value if isinstance(value, dict) else {}
+
+
+def _detect_donor_withdrawal(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
+    """PRC decided the donor's request to stop being a donor."""
+    decided = _withdrawal(after)
+    decision = norm(decided.get("status"))
+    if decision not in ("approved", "declined"):
+        return []
+    if before is not None and norm(_withdrawal(before).get("status")) == decision:
+        return []
+    when = first_time(decided, "decidedAt") or first_time(after, "updatedAt")
+    return [
+        Intent(
+            kind=Kind.DONOR_WITHDRAWAL_DECIDED,
+            key=f"{ids['donorId']}_withdrawal_{millis(when)}",
+            occurred_at=when,
+            data=after,
+            ids={**ids, "decision": decision},
+        )
+    ]
+
+
+def _screening(data: Optional[dict]) -> dict:
+    value = (data or {}).get("lastScreening")
+    return value if isinstance(value, dict) else {}
+
+
+def _detect_donor_visit(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
+    """PRC recorded a visit (Official Workflow §3.4-§3.6): a donation, a
+    deferral or not eligible. lastScreening.screenedAt changes per visit."""
+    screened_at = str(_screening(after).get("screenedAt") or "")
+    result = norm(_screening(after).get("result"))
+    if not screened_at or result not in ("eligible", "deferred", "ineligible"):
+        return []
+    if before is not None and str(_screening(before).get("screenedAt") or "") == screened_at:
+        return []
+    return [
+        Intent(
+            kind=Kind.DONOR_VISIT_RECORDED,
+            key=f"{ids['donorId']}_visit_{screened_at}",
+            occurred_at=first_time(after, "updatedAt"),
+            data=after,
+            ids={**ids, "result": result},
+        )
+    ]
+
+
 def _detect_donor(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
     intents = []
     donor_id = ids["donorId"]
 
     status = _donor_status(after)
-    if status in (DonorStatus.APPROVED, DonorStatus.REJECTED) and status != _donor_status(before):
+    # Back from a declined cancellation request: not a new review decision
+    # (DONOR_CANCELLATION_DECIDED tells the applicant instead).
+    from_cancellation = _donor_status(before) == DonorStatus.CANCELLATION_REQUESTED
+    if (status in (DonorStatus.APPROVED, DonorStatus.REJECTED) and status != _donor_status(before)
+            and not from_cancellation):
         # reviewEventId changes on every PRC decision, so a re-review notifies again.
         review_key = after.get("reviewEventId") or millis(first_time(after, "reviewedAt"))
         intents.append(
@@ -128,6 +217,10 @@ def _detect_donor(ids: dict, before: Optional[dict], after: dict) -> list[Intent
                 ids={**ids, "status": status},
             )
         )
+
+    intents += _detect_donor_cancellation(ids, before, after)
+    intents += _detect_donor_withdrawal(ids, before, after)
+    intents += _detect_donor_visit(ids, before, after)
 
     appointment_key = _appointment_key(after)
     if appointment_key and appointment_key != _appointment_key(before):
@@ -163,6 +256,7 @@ _REQUEST_TRANSITIONS = {
 def _detect_request(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
     return (
         _detect_request_status(ids, before, after)
+        + _detect_matching_authorized(ids, before, after)
         + _detect_cancellation_declined(ids, before, after)
         + _detect_fulfillment_log(ids, before, after)
     )
@@ -170,7 +264,7 @@ def _detect_request(ids: dict, before: Optional[dict], after: dict) -> list[Inte
 
 # fulfillmentLog entry types the requester is told about. "released" entries
 # that complete the request are covered by the fulfilled notice instead.
-NOTIFIED_LOG_TYPES = ("ready", "extended", "released", "returned_to_stock")
+NOTIFIED_LOG_TYPES = ("ready", "extended", "released", "returned_to_stock", "unready")
 
 
 def _log_entries(data: Optional[dict]) -> list:
@@ -192,6 +286,10 @@ def _detect_fulfillment_log(ids: dict, before: Optional[dict], after: dict) -> l
             continue
         if kind == "released" and entry.get("completes") is True:
             continue
+        # "No longer ready" is told to the requester only when PRC took it
+        # back because they did not show up to pick it up (noShow).
+        if kind == "unready" and entry.get("noShow") is not True:
+            continue
         intents.append(
             Intent(
                 kind=Kind.REQUEST_FULFILLMENT_LOGGED,
@@ -202,6 +300,31 @@ def _detect_fulfillment_log(ids: dict, before: Optional[dict], after: dict) -> l
             )
         )
     return intents
+
+
+def _matching_status(data: Optional[dict]) -> str:
+    value = (data or {}).get("donorMatching")
+    return norm(value.get("status")) if isinstance(value, dict) else ""
+
+
+def _detect_matching_authorized(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
+    """PRC authorized donor matching (blood_requests.donorMatching.status
+    becomes "authorized"). Matching donors are alerted then, not on approval.
+    Changing the authorized units later is not a new event."""
+    if _matching_status(after) != "authorized":
+        return []
+    if before is not None and _matching_status(before) == "authorized":
+        return []
+    matching = after.get("donorMatching") or {}
+    return [
+        Intent(
+            kind=Kind.DONOR_MATCHING_AUTHORIZED,
+            key=f"{ids['requestId']}_matching",
+            occurred_at=first_time(matching, "authorizedAt") or first_time(after, "updatedAt"),
+            data=after,
+            ids=ids,
+        )
+    ]
 
 
 def _cancellation_request(data: Optional[dict]) -> dict:
@@ -262,8 +385,16 @@ def _detect_request_status(ids: dict, before: Optional[dict], after: dict) -> li
     if status == previous or status not in _REQUEST_TRANSITIONS:
         return []
 
-    # approved and active mean the same thing; switching between them is not news.
-    if status in RequestStatus.OPEN and previous in RequestStatus.OPEN:
+    # PRC declined a cancellation request: the request returns to the status
+    # it had before (cancellationRequest.previousStatus). That is not a new
+    # approval; the requester hears about it from REQUEST_CANCELLATION_DECLINED.
+    if previous == RequestStatus.CANCELLATION_REQUESTED and status != RequestStatus.CANCELLED:
+        return []
+
+    # Approval is news only once, coming out of review. Moving between open
+    # statuses is not: approved / active / matched (legacy values, migrated to
+    # "approved"), or back from Ready for Pickup after a release.
+    if status in RequestStatus.OPEN and previous not in ("", RequestStatus.PENDING):
         return []
 
     kind, time_fields = _REQUEST_TRANSITIONS[status]
@@ -287,6 +418,9 @@ _OFFER_TRANSITIONS = {
     OfferStatus.LEGACY_ACCEPTED: (Kind.OFFER_APPROVED, ("approvedAt", "updatedAt")),
     OfferStatus.REJECTED: (Kind.OFFER_REJECTED, ("rejectedAt", "updatedAt")),
     OfferStatus.DONATED: (Kind.OFFER_DONATED, ("donatedAt", "updatedAt")),
+    # PRC could not use a donor's chosen donation for that request (the
+    # donation is available again for another request).
+    "not_used": (Kind.OFFER_NOT_USED, ("notUsedAt", "updatedAt")),
 }
 
 
@@ -307,6 +441,10 @@ def _detect_offer(ids: dict, before: Optional[dict], after: dict) -> list[Intent
         ]
 
     if status == previous or status not in _OFFER_TRANSITIONS:
+        return []
+    # The donor chose this request for an already-collected donation (Respond,
+    # Official Workflow §4.4): the app already told them on screen.
+    if before is None and norm(after.get("source")) == "donation":
         return []
 
     kind, time_fields = _OFFER_TRANSITIONS[status]

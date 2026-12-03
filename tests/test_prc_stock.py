@@ -65,18 +65,19 @@ class PlanTest(unittest.TestCase):
     def test_pending_request_is_approved_and_kept_from_donors_when_fully_covered(self):
         plan = plan_notice(request(id="r1"), GOOD, "prc", NOW, TS)
         self.assertTrue(plan.approve)
-        self.assertEqual(plan.request_update["status"], "active")
+        self.assertEqual(plan.request_update["status"], "approved")
         self.assertEqual(plan.request_update["reviewedBy"], "prc")
         self.assertEqual(plan.request_update["prcStock"]["reservedUnits"], 2)
         self.assertEqual(plan.request_update["prcStock"]["noticeCount"], 1)
         self.assertEqual(plan.notice_entry["notifiedAt"], NOW)
         self.assertIsNone(plan.summary)  # no donors needed
-        self.assertEqual(plan.submission_id, "req1")
+        # §9: the ID review stays on the request; id_verifications untouched.
+        self.assertFalse(hasattr(plan, "submission_id"))
 
     def test_partial_cover_publishes_to_donors(self):
         plan = plan_notice(request(id="r1", unitsRequired=3), GOOD, "prc", NOW, TS)
         self.assertEqual(plan.summary["requestId"], "r1")
-        self.assertEqual(plan.summary["status"], "active")
+        self.assertEqual(plan.summary["status"], "approved")
         self.assertNotIn("patientName", plan.summary)
         # Donors are asked only for the units PRC's stock does not cover.
         self.assertEqual(plan.summary["unitsRequired"], 3)
@@ -98,7 +99,6 @@ class PlanTest(unittest.TestCase):
         self.assertFalse(plan.approve)
         self.assertNotIn("status", plan.request_update)
         self.assertIsNone(plan.summary)
-        self.assertIsNone(plan.submission_id)
         self.assertEqual(plan.notice_number, 2)
 
     def test_refusals(self):

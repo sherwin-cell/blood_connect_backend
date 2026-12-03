@@ -6,6 +6,11 @@ from contextlib import asynccontextmanager
 
 import firebase_admin
 
+from network import force_ipv4_if_enabled
+
+# Before any outbound HTTP: see network.py (slow NAT64 IPv6 on some routers).
+force_ipv4_if_enabled()
+
 from firebase_admin import credentials, firestore
 from fastapi import FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,17 +20,34 @@ from fastapi.responses import JSONResponse
 from routers.donor_notifications import router as donor_notifications_router
 from notifications.config import Settings
 from notifications.worker import NotificationWorker
-from jobs.request_expiration import ExpirationSettings, RequestExpirer
 from verification import router as face_verification
 from account import router as account_router
+from members import router as member_id_router
 from files import router as files_router
 from prc_stock import router as prc_stock_router
+from appointments import router as appointments_router
+from donations import router as donations_router
+from donations.service import DonationService
+from appointments.reminders import ReminderJob
+from appointments.service import AppointmentService
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 log = logging.getLogger("blood_connect")
+
+# Verification audit log (attempt counters only, no personal data; see
+# verification/audit.py): logs/verification.log, ~5 MB x 5 backups. The
+# console output above is unchanged. VERIFICATION_LOG_FILE overrides the
+# path; an empty value turns the file off (the tests do this).
+from verification.audit import configure_file_logging  # noqa: E402
+
+_verification_log = os.getenv(
+    "VERIFICATION_LOG_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "verification.log"))
+if _verification_log:
+    configure_file_logging(_verification_log)
 
 
 # ------------------------------------------------------------------------------
@@ -57,12 +79,12 @@ db = firestore.client() if cred else None
 # ------------------------------------------------------------------------------
 
 notification_worker = None
-request_expirer = None
+reminder_job = None
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global notification_worker, request_expirer
+    global notification_worker, reminder_job
 
     settings = Settings.from_env()
     if settings.enabled and db is not None:
@@ -71,13 +93,9 @@ async def lifespan(_app: FastAPI):
     elif settings.enabled:
         log.warning("Firebase credentials missing; notification worker not started.")
 
-    # Marks open blood requests past their needed-by date as expired.
-    expiration_settings = ExpirationSettings.from_env()
-    if expiration_settings.enabled and db is not None:
-        request_expirer = RequestExpirer(db, expiration_settings)
-        request_expirer.start()
-    elif expiration_settings.enabled:
-        log.warning("Firebase credentials missing; request expiration not started.")
+    # No request expiration job: the Official Workflow (section 2.3) ends a
+    # request only as Fulfilled or Cancelled, each confirmed by PRC. The admin
+    # portal flags requests past their needed-by date for PRC review.
 
     # Face matching for POST /api/verification/face.
     if db is not None:
@@ -85,6 +103,13 @@ async def lifespan(_app: FastAPI):
         account_router.configure(account_router.build_service(db))
         files_router.configure(files_router.build_service(db))
         prc_stock_router.configure(prc_stock_router.build_service(db))
+        # Donor appointments (Official Workflow §3.3) and the day-before
+        # reminder for confirmed ones.
+        appointments_router.configure(AppointmentService(db))
+        donations_router.configure(DonationService(db))
+        reminder_job = ReminderJob(db)
+        reminder_job.start()
+        member_id_router.configure(member_id_router.build_service(db))
     else:
         log.warning("Firebase credentials missing; face verification and "
                     "account deletion disabled.")
@@ -95,8 +120,11 @@ async def lifespan(_app: FastAPI):
     account_router.configure(None)
     files_router.configure(None)
     prc_stock_router.configure(None)
-    if request_expirer is not None:
-        request_expirer.stop()
+    appointments_router.configure(None)
+    donations_router.configure(None)
+    if reminder_job is not None:
+        reminder_job.stop()
+    member_id_router.configure(None)
     if notification_worker is not None:
         notification_worker.stop()
 
@@ -148,12 +176,18 @@ app.include_router(face_verification.router)
 # DELETE /api/admin/users/{uid} (PRC admin's Firebase ID token required)
 app.include_router(account_router.router)
 
+# POST /api/account/member-id (Firebase ID token): the caller's Member ID,
+# assigned on first call (members/member_id.py)
+app.include_router(member_id_router.router)
+
 # POST /api/files/{id_front|id_back|brf}, GET /api/files/view, GET /api/files/content
 # (Firebase ID token)
 app.include_router(files_router.router)
 
 # POST /api/admin/requests/{request_id}/prc-stock (admin portal)
 app.include_router(prc_stock_router.router)
+app.include_router(appointments_router.router)
+app.include_router(donations_router.router)
 
 
 # ------------------------------------------------------------------------------
@@ -167,9 +201,6 @@ def health_check():
         "service": "Blood-Connect API",
         "notificationWorker": (
             notification_worker.status() if notification_worker else "disabled"
-        ),
-        "requestExpiration": (
-            request_expirer.status() if request_expirer else "disabled"
         ),
     }
 

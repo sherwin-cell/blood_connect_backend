@@ -270,7 +270,8 @@ class PushPreferencesTest(unittest.TestCase):
         # the 12-hour pickup window (ready for pickup, extended).
         self.assertEqual(uncategorised, {T.ID_VERIFICATION_APPROVED, T.ID_VERIFICATION_REJECTED,
                                          T.PRC_STOCK_AVAILABLE, T.REQUEST_READY_FOR_PICKUP,
-                                         T.REQUEST_PICKUP_EXTENDED})
+                                         T.REQUEST_PICKUP_EXTENDED, T.REQUEST_NO_LONGER_READY,
+                                     T.DONOR_APPOINTMENT_REMINDER})
 
 
 class DeliveryMutedTest(unittest.TestCase):

@@ -101,8 +101,8 @@ class FileService:
                            {"message": f"The file must be at most {limit // (1024 * 1024)} MB."})
         extension = detect_extension(kind, data)
         if extension is None:
-            wanted = "a PDF" if kind == "brf" else "a JPEG or PNG photo"
-            return Outcome(400, Code.INVALID_FILE_TYPE, {"message": f"The file must be {wanted}."})
+            return Outcome(400, Code.INVALID_FILE_TYPE,
+                           {"message": "The file must be a JPEG or PNG photo."})
         if self._storage is None:
             return Outcome(503, Code.NOT_CONFIGURED, {"message": "Secure uploads are not configured."})
         try:

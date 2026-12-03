@@ -11,7 +11,9 @@ from typing import Any, Callable, Optional, Protocol, Union
 from .model import (
     OPEN,
     PENDING,
+    MATCHING_NOT_AUTHORIZED,
     accepting_offers,
+    donor_facing_units,
     is_archived,
     quantities,
     reservation_limits,
@@ -20,7 +22,7 @@ from .model import (
 
 log = logging.getLogger(__name__)
 
-APPROVED_STATUS = "active"  # what the admin portal writes when approving
+APPROVED_STATUS = "approved"  # Official Workflow status (legacy alias: "active")
 MIN_INSTRUCTIONS = 10
 MAX_INSTRUCTIONS = 600
 MAX_CHAT_MESSAGE = 1000
@@ -66,10 +68,17 @@ class Plan:
     requester_id: str
     approve: bool
     summary: Optional[dict]  # request_summaries doc to publish, if any
-    submission_id: Optional[str]  # id_verifications doc to approve, if any
     # Fields to update on an existing request_summaries doc (open request
     # whose reservation changed), if any.
     summary_update: Optional[dict] = None
+
+
+def general_location(request: dict):
+    """"Bulan, Sorsogon" from the hospital municipality (D5), or None."""
+    municipality = str(request.get("hospitalMunicipality") or "").strip()
+    if not municipality:
+        return None
+    return f"{municipality}, {str(request.get('hospitalProvince') or '').strip() or 'Sorsogon'}"
 
 
 def clean_notice(notice: Notice) -> Union[Notice, Outcome]:
@@ -141,28 +150,47 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
     update = {"prcStock": stock, "updatedAt": timestamp, "fulfillmentRevision": revision + 1}
     if approve:
         # Reviewing and reserving stock in one step approves the request.
-        update.update({"status": APPROVED_STATUS, "reviewedAt": timestamp, "reviewedBy": admin_uid})
+        # Donor matching for any units the stock does not cover waits for
+        # PRC to authorize it (Official Workflow §2.2 B).
+        update.update({"status": APPROVED_STATUS, "reviewedAt": timestamp, "reviewedBy": admin_uid,
+                       "donorMatching": {"status": MATCHING_NOT_AUTHORIZED}})
+        # PRC's check of the attached ID belongs to this request (§9: PRC
+        # never approves identity verification, so id_verifications is not
+        # touched). The portal requires "ID matches requester" first.
+        if isinstance(request.get("idVerification"), dict):
+            update["idVerification.prcReview"] = {
+                "result": "matches", "reviewedBy": admin_uid, "reviewedAt": timestamp,
+            }
 
     # Donors are asked only for what PRC's stock does not cover.
-    after = quantities({**request, "prcStock": {"reservedUnits": units}}, offers)
+    after_request = {**request, "prcStock": {"reservedUnits": units}}
+    if approve:
+        after_request["donorMatching"] = {"status": MATCHING_NOT_AUTHORIZED}
+    after = quantities(after_request, offers)
     outstanding = after["outstanding"]
-    accepting = accepting_offers(APPROVED_STATUS if approve else status, after)
+    donor_units = donor_facing_units(after_request, after)
+    accepting = accepting_offers(APPROVED_STATUS if approve else status, after, after_request)
     summary = None
     summary_update = None
     if approve and outstanding > 0:
-        # The rest still has to come from donors: publish the request to them
-        # as the portal's Approve does. Fully covered requests stay hidden.
+        # The rest may come from donors: the summary is written now but stays
+        # closed (acceptingOffers false) until PRC authorizes donor matching.
+        # Fully covered requests get no summary.
         summary = {
             "requestId": request.get("id"),
+            # BR-YYYY-NNNNNN (request_numbers/); the System Request ID donors see.
+            "requestNumber": request.get("requestNumber"),
             "bloodType": request.get("bloodType"),
-            "component": request.get("component"),
+            # Official Workflow §4.3: no blood component on the donor card.
             "unitsRequired": request.get("unitsRequired"),
-            "outstandingUnits": outstanding,
+            "outstandingUnits": donor_units,
             "acceptingOffers": accepting,
             "urgency": request.get("urgency"),
             "hospitalName": request.get("hospitalName"),
+            "generalLocation": general_location(request),
             "neededByDate": request.get("neededByDate") or request.get("neededBy")
             or request.get("requiredDate"),
+            "neededByTime": request.get("neededByTime") or None,
             "status": APPROVED_STATUS,
             "createdAt": request.get("createdAt") or timestamp,
             "updatedAt": timestamp,
@@ -170,7 +198,7 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
     elif not approve:
         # Already open: keep the donors' view in step with the new
         # reservation (applied only if the request was published to donors).
-        summary_update = {"outstandingUnits": outstanding, "acceptingOffers": accepting,
+        summary_update = {"outstandingUnits": donor_units, "acceptingOffers": accepting,
                           "updatedAt": timestamp}
 
     return Plan(
@@ -187,7 +215,6 @@ def plan_notice(request: Optional[dict], notice: Notice, admin_uid: str, now: da
         requester_id=str(requester_id),
         approve=approve,
         summary=summary,
-        submission_id=(request.get("idVerificationSubmissionId") or None) if approve else None,
         summary_update=summary_update,
     )
 
@@ -264,5 +291,7 @@ class PrcStockService:
             "noticeNumber": result.notice_number,
             "notificationCreated": notified,
             "chatMessageSent": chat_sent,
-            "publishedToDonors": result.summary is not None,
+            # Donors see the request only after PRC authorizes matching.
+            "publishedToDonors": False,
+            "matchingNeedsAuthorization": result.summary is not None,
         })

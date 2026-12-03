@@ -122,6 +122,38 @@ class WorkerHooksTest(unittest.TestCase):
         worker._db.collection.return_value.document.return_value.update.assert_called_with(
             {"matchingDonorsNotified": 2})
 
+    def test_approval_waits_for_matching_authorization(self):
+        # Official Workflow §2.2 B: approval tells the requester only; donors
+        # are alerted when PRC authorizes donor matching.
+        from notifications.events import Intent, Kind
+
+        worker = self._worker()
+        worker._requester_id = mock.Mock(return_value="req")
+        worker._matching_donors = mock.Mock(return_value=[mock.Mock(user_id="d1")])
+        data = {"status": "active", "bloodType": "A+", "unitsRequired": 2,
+                "donorMatching": {"status": "not_authorized"}}
+        worker._request_approved(Intent(Kind.REQUEST_APPROVED, "k", None, data=data,
+                                        ids={"requestId": "r1"}))
+        worker._matching_donors.assert_not_called()
+        self.assertEqual(worker._notify.call_count, 1)  # the requester
+
+        authorized = {**data, "donorMatching": {"status": "authorized", "units": 2}}
+        worker._donor_matching_authorized(Intent(Kind.DONOR_MATCHING_AUTHORIZED, "k2", None,
+                                                 data=authorized, ids={"requestId": "r1"}))
+        worker._matching_donors.assert_called_once()
+        worker._db.collection.return_value.document.return_value.update.assert_called_with(
+            {"matchingDonorsNotified": 1})
+
+    def test_no_donor_alerts_for_a_closed_request(self):
+        from notifications.events import Intent, Kind
+
+        worker = self._worker()
+        worker._matching_donors = mock.Mock(return_value=[mock.Mock(user_id="d1")])
+        closed = {"status": "cancelled", "donorMatching": {"status": "authorized", "units": 1}}
+        worker._donor_matching_authorized(Intent(Kind.DONOR_MATCHING_AUTHORIZED, "k", None,
+                                                 data=closed, ids={"requestId": "r1"}))
+        worker._matching_donors.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
