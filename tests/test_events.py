@@ -160,6 +160,29 @@ class OtherEvents(unittest.TestCase):
                          [Kind.ANNOUNCEMENT_PUBLISHED])
         self.assertEqual(detect(events.ANNOUNCEMENTS, ids, live, {**live, "title": "Drive!"}), [])
 
+    def test_announcement_pushed_once_after_archive_and_restore(self):
+        # Archiving hides it; restoring publishes it again with the same key,
+        # so the worker's broadcasts/announcement_{id} create() blocks a
+        # second push.
+        ids = {"announcementId": "a1"}
+        live = {"title": "Drive", "status": "published", "publishedAt": T1}
+        archived = {**live, "status": "archived"}
+        first = detect(events.ANNOUNCEMENTS, ids, None, live)
+        self.assertEqual(detect(events.ANNOUNCEMENTS, ids, live, archived), [])
+        again = detect(events.ANNOUNCEMENTS, ids, archived, live)
+        self.assertEqual(kinds(again), [Kind.ANNOUNCEMENT_PUBLISHED])
+        self.assertEqual(again[0].key, first[0].key)
+
+    def test_announcement_push_opens_announcements(self):
+        from unittest import mock
+        from notifications import delivery
+        from notifications.constants import ANNOUNCEMENTS_ROUTE
+
+        self.assertEqual(ANNOUNCEMENTS_ROUTE, "announcements")
+        with mock.patch.object(delivery.messaging, "send", return_value="m1") as send:
+            delivery.send_announcement("a1", "Drive", "Join us")
+        self.assertEqual(send.call_args.args[0].data["route"], "announcements")
+
 
 if __name__ == "__main__":
     unittest.main()

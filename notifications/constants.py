@@ -60,6 +60,8 @@ PRC_SUPPORT_ID = "prc_support_admin"
 
 # FCM topic every app install subscribes to.
 ANNOUNCEMENTS_TOPIC = "announcements"
+# App screen an announcement push opens (lib/core/services/notification_router.dart).
+ANNOUNCEMENTS_ROUTE = "announcements"
 
 # Android channel created by the mobile app (PushNotificationService).
 ANDROID_CHANNEL_ID = "blood_connect_notifications"

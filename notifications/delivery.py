@@ -26,7 +26,7 @@ from firebase_admin import exceptions as firebase_exceptions
 from firebase_admin import firestore, messaging
 from google.cloud.firestore_v1 import transactional
 
-from .constants import ANDROID_CHANNEL_ID, ANNOUNCEMENTS_TOPIC
+from .constants import ANDROID_CHANNEL_ID, ANNOUNCEMENTS_ROUTE, ANNOUNCEMENTS_TOPIC
 from .outbox import COLLECTION, CONTEXT_FIELDS, PUSH_PENDING
 from .preferences import push_allowed
 
@@ -160,7 +160,7 @@ def send_announcement(announcement_id: str, title: str, message: str) -> str:
         messaging.Message(
             topic=ANNOUNCEMENTS_TOPIC,
             notification=messaging.Notification(title=title, body=message),
-            data={"type": "announcement", "route": "home", "announcementId": announcement_id},
+            data={"type": "announcement", "route": ANNOUNCEMENTS_ROUTE, "announcementId": announcement_id},
             android=_android_config(),
         )
     )
