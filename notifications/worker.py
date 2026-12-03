@@ -224,6 +224,8 @@ class NotificationWorker:
             entity("id_verifications", events.ID_VERIFICATIONS,
                    lambda _w: db.collection("id_verifications"),
                    lambda ref: {"submissionId": ref.id}),
+            entity("donations", events.DONATIONS, lambda _w: db.collection("donations"),
+                   lambda ref: {"donationId": ref.id}),
             entity("announcements", events.ANNOUNCEMENTS,
                    lambda _w: db.collection("announcements"),
                    lambda ref: {"announcementId": ref.id}),
@@ -439,6 +441,7 @@ class NotificationWorker:
             Kind.DONOR_CANCELLATION_DECIDED: self._donor_cancellation_decided,
             Kind.DONOR_WITHDRAWAL_DECIDED: self._donor_withdrawal_decided,
             Kind.DONOR_VISIT_RECORDED: self._donor_visit_recorded,
+            Kind.DONATION_AVAILABILITY_CHANGED: self._donation_availability_changed,
             Kind.ID_VERIFICATION_REVIEWED: self._id_verification_reviewed,
             Kind.REQUEST_SUBMITTED: self._request_submitted,
             Kind.REQUEST_APPROVED: self._request_approved,
@@ -494,6 +497,14 @@ class NotificationWorker:
         user_id = intent.data.get("userId") or intent.ids["donorId"]
         self._notify(user_id, notification_type, intent,
                      content.donor_visit(intent.data, result), Route.ACTIVITY)
+
+    def _donation_availability_changed(self, intent: Intent) -> None:
+        status = intent.ids["status"]
+        available = status == "available"
+        user_id = intent.data.get("userId") or intent.data.get("donorId")
+        self._notify(user_id, T.DONATION_AVAILABLE if available else T.DONATION_NOT_USABLE, intent,
+                     content.donation_availability(intent.data, status),
+                     Route.BLOOD_REQUESTS if available else Route.ACTIVITY)
 
     def _donor_appointment_changed(self, intent: Intent) -> None:
         user_id = intent.data.get("userId") or intent.ids["donorId"]

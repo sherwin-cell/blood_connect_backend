@@ -79,6 +79,9 @@ class NotificationType:
     DONOR_WITHDRAWAL_APPROVED = "donor_withdrawal_approved"
     DONOR_WITHDRAWAL_DECLINED = "donor_withdrawal_declined"
     DONATION_RECORDED = "donation_recorded"
+    # PRC confirmed the donation available for matching (§4.3), or not usable.
+    DONATION_AVAILABLE = "donation_available"
+    DONATION_NOT_USABLE = "donation_not_usable"
     OFFER_NOT_USED = "offer_not_used"
     DONOR_SCREENING_RESULT = "donor_screening_result"
     # Day-before reminder for a confirmed appointment (appointments/reminders.py).
@@ -128,3 +131,4 @@ class Route:
     MY_OFFERS = "my_offers"  # donor's "My donation offers"
     CHAT = "chat"  # chat room (needs chatId)
     HOME = "home"
+    BLOOD_REQUESTS = "blood_requests"  # donor's matched Blood Requests list

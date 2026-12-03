@@ -27,6 +27,7 @@ OFFERS = "offers"
 MESSAGES = "messages"
 ID_VERIFICATIONS = "id_verifications"
 ANNOUNCEMENTS = "announcements"
+DONATIONS = "donations"
 
 
 class Kind:
@@ -39,6 +40,8 @@ class Kind:
     # PRC confirmed or declined an active donor's request to stop donating.
     DONOR_WITHDRAWAL_DECIDED = "donor_withdrawal_decided"
     DONOR_VISIT_RECORDED = "donor_visit_recorded"
+    # PRC marked a recorded donation available for matching, or not usable.
+    DONATION_AVAILABILITY_CHANGED = "donation_availability_changed"
     OFFER_NOT_USED = "offer_not_used"
     REQUEST_SUBMITTED = "request_submitted"
     REQUEST_APPROVED = "request_approved"
@@ -531,6 +534,36 @@ def _detect_announcement(ids: dict, before: Optional[dict], after: dict) -> list
     ]
 
 
+# --------------------------------------------------------------------------
+# donations/{donationId}
+# --------------------------------------------------------------------------
+
+# Availability changes the donor is told about here. pending_lab is the
+# "Donation Completed" notice (DONOR_VISIT_RECORDED); assigned, released and
+# prc_stock follow the donor's own choice or PRC's processing.
+NOTIFIED_AVAILABILITY = ("available", "not_usable")
+
+
+def _detect_donation(ids: dict, before: Optional[dict], after: dict) -> list[Intent]:
+    """Official Workflow §4.3: once PRC confirms a donation available, the
+    donor may choose a matching request. One notice per donation and status
+    (a donation returned by "Not used" is announced by OFFER_NOT_USED)."""
+    status = norm(after.get("availabilityStatus"))
+    if status not in NOTIFIED_AVAILABILITY:
+        return []
+    if before is not None and norm(before.get("availabilityStatus")) == status:
+        return []
+    return [
+        Intent(
+            kind=Kind.DONATION_AVAILABILITY_CHANGED,
+            key=f"{ids['donationId']}_{status}",
+            occurred_at=first_time(after, "availabilityUpdatedAt", "availableAt", "updatedAt"),
+            data=after,
+            ids={**ids, "status": status},
+        )
+    ]
+
+
 _DETECTORS = {
     DONORS: _detect_donor,
     REQUESTS: _detect_request,
@@ -538,4 +571,5 @@ _DETECTORS = {
     MESSAGES: _detect_message,
     ID_VERIFICATIONS: _detect_id_verification,
     ANNOUNCEMENTS: _detect_announcement,
+    DONATIONS: _detect_donation,
 }

@@ -188,6 +188,59 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class DonationEvents(unittest.TestCase):
+    """Official Workflow §4.3: once PRC confirms a donation is available,
+    the donor can choose a matching request; they are told so once."""
+
+    ids = {"donationId": "d1_2026-12-08"}
+    lab = {"donorId": "d1", "userId": "d1", "availabilityStatus": "pending_lab",
+           "confirmedBloodType": "O+", "updatedAt": T1}
+
+    def test_available_once(self):
+        available = {**self.lab, "availabilityStatus": "available", "availabilityUpdatedAt": T1}
+        intents = detect(events.DONATIONS, self.ids, self.lab, available)
+        self.assertEqual(kinds(intents), [Kind.DONATION_AVAILABILITY_CHANGED])
+        self.assertEqual(intents[0].ids["status"], "available")
+        self.assertEqual(intents[0].key, "d1_2026-12-08_available")
+        # Unchanged status, or a later edit: nothing new.
+        self.assertEqual(detect(events.DONATIONS, self.ids, available, {**available, "units": 1}), [])
+
+    def test_not_usable(self):
+        intents = detect(events.DONATIONS, self.ids, self.lab,
+                         {**self.lab, "availabilityStatus": "not_usable"})
+        self.assertEqual(intents[0].ids["status"], "not_usable")
+
+    def test_other_changes_are_silent(self):
+        # Recorded (pending_lab), assigned, released and PRC stock have their
+        # own notices or none.
+        self.assertEqual(detect(events.DONATIONS, self.ids, None, self.lab), [])
+        available = {**self.lab, "availabilityStatus": "available"}
+        for status in ("assigned", "released", "prc_stock"):
+            self.assertEqual(
+                detect(events.DONATIONS, self.ids, available, {**available, "availabilityStatus": status}), [])
+
+    def test_seen_first_as_available(self):
+        # Created already available, or first seen after a restart: the
+        # worker's time filter decides; the intent still exists.
+        available = {**self.lab, "availabilityStatus": "available", "availabilityUpdatedAt": T1}
+        self.assertEqual(kinds(detect(events.DONATIONS, self.ids, None, available)),
+                         [Kind.DONATION_AVAILABILITY_CHANGED])
+
+    def test_content_and_category(self):
+        from notifications import content, preferences
+        from notifications.constants import NotificationType as T, Route
+
+        title, message = content.donation_availability({"confirmedBloodType": "O+"}, "available")
+        self.assertEqual(title, "Your donated blood is available")
+        self.assertIn("O+", message)
+        self.assertIn("Blood Requests", message)
+        title, _ = content.donation_availability({}, "not_usable")
+        self.assertEqual(title, "About your donated blood")
+        self.assertEqual(preferences.category_for(T.DONATION_AVAILABLE), preferences.DONATION_UPDATES)
+        self.assertEqual(preferences.category_for(T.DONATION_NOT_USABLE), preferences.DONATION_UPDATES)
+        self.assertEqual(Route.BLOOD_REQUESTS, "blood_requests")
+
+
 class RequestExpiredNotification(unittest.TestCase):
     def test_message(self):
         from notifications import content

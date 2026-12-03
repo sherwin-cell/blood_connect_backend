@@ -438,6 +438,18 @@ def request_cancellation_declined(request: dict) -> tuple[str, str]:
     return ("Request kept open", f"{message} {note}" if note else f"{message} Open the app for details.")
 
 
+def donation_availability(donation: dict, status: str) -> tuple[str, str]:
+    """PRC finished checking a recorded donation (Official Workflow §3.6, §4.3)."""
+    if status == "available":
+        blood_type = str(donation.get("confirmedBloodType") or "").strip().upper()
+        return ("Your donated blood is available",
+                f"PRC confirmed your{f' {blood_type}' if blood_type else ''} donation is available. "
+                "Open Blood Requests to choose the approved request you want it to support.")
+    return ("About your donated blood",
+            "After testing, PRC could not use your donated blood for matching. "
+            "Thank you for donating. For questions, contact PRC through Chat with PRC.")
+
+
 def offer_not_used(offer: dict) -> tuple[str, str]:
     reason = str(offer.get("notUsedReason") or "").strip()
     return ("Choose another request",
