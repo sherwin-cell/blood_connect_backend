@@ -17,7 +17,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 # Import donor notification router
-from routers.donor_notifications import router as donor_notifications_router
 from notifications.config import Settings
 from notifications.worker import NotificationWorker
 from verification import router as face_verification
@@ -163,11 +162,6 @@ app.add_middleware(
 # ------------------------------------------------------------------------------
 # 4. Register API Routers
 # ------------------------------------------------------------------------------
-
-# Deprecated: the notification worker now sends donor approval/rejection
-# notifications automatically. Kept so older admin builds do not error.
-# POST /api/donors/notify-status
-app.include_router(donor_notifications_router)
 
 # POST /api/verification/face (Firebase ID token required)
 app.include_router(face_verification.router)

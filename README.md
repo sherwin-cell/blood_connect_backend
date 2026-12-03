@@ -352,12 +352,6 @@ Firestore usage on the Spark plan: each start reads every document in
 python -m unittest discover -s tests -t .
 ```
 
-## Deprecated
-
-`POST /api/donors/notify-status` still works, but the worker now sends donor
-approval/rejection notifications automatically. Calling the endpoint as well
-sends a second push. The admin app no longer calls it.
-
 ## Account deletion (DELETE /api/account)
 
 The app's Profile > Privacy & Security > Delete Account calls this endpoint

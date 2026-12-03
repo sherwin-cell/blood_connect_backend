@@ -14,7 +14,7 @@ PH_TZ = timezone(timedelta(hours=8))
 class RequestStatus:
     PENDING = "pending"
     APPROVED = "approved"
-    ACTIVE = "active"  # legacy alias of approved; what the admin app writes
+    ACTIVE = "active"  # legacy alias of approved (older requests; the admin portal now writes "approved")
     MATCHED = "matched"
     # PRC confirmed blood is ready for release (Step 4); still open.
     READY_FOR_PICKUP = "ready_for_pickup"
