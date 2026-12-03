@@ -133,6 +133,16 @@ def donor_appointment(donor: dict) -> tuple[str, str]:
         return ("Appointment booking declined",
                 "PRC could not confirm your booking" + (f": {reason}" if reason else ".")
                 + " Please book another time or visit PRC as a walk-in.")
+    moved_from = appointment.get("movedFrom") if isinstance(appointment.get("movedFrom"), dict) else {}
+    if status == "scheduled" and moved_from and str(moved_from.get("date") or "") != str(appointment.get("date") or ""):
+        # PRC changed the day of a confirmed visit (admin "Change day").
+        day = _visit_day(str(appointment.get("date") or ""))
+        hours = str(appointment.get("time") or "").strip()
+        place = f" at {where}" if where else ""
+        return ("Appointment moved",
+                f"PRC moved your visit{f': {reason}' if reason else ''}. "
+                + (f"Come to PRC-Sorsogon {day}{f', {hours}' if hours else ''}{place}. " if day else "")
+                + "Bring your valid ID.")
     if status == "scheduled" and appointment.get("slotId"):
         day = _visit_day(str(appointment.get("date") or ""))
         hours = str(appointment.get("time") or "").strip()

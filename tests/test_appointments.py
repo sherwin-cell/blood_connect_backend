@@ -144,6 +144,23 @@ class Wording(unittest.TestCase):
         cancelled = {"appointment": {**base["appointment"], "reason": "PRC emergency meeting"}, "appointmentStatus": "cancelled"}
         self.assertIn("PRC emergency meeting", content.donor_appointment(cancelled)[1])
 
+    def test_moved_by_prc(self):
+        # Admin "Change day" (Official Workflow §6.2 #4): same status, new day.
+        moved = {"appointmentStatus": "scheduled", "appointment": {
+            "slotId": "s2", "date": "2026-12-14", "time": "8:00 AM - 3:00 PM",
+            "reason": "PRC blood drive that day",
+            "movedFrom": {"date": "2026-12-08", "slotId": "s1"}}}
+        title, message = content.donor_appointment(moved)
+        self.assertEqual(title, "Appointment moved")
+        self.assertIn("Dec 14", message)
+        self.assertIn("PRC blood drive that day", message)
+        # The worker sees the new day as a change.
+        before = {"appointmentStatus": "scheduled", "appointment": {"slotId": "s1", "date": "2026-12-08", "time": "8:00 AM - 3:00 PM"}}
+        from notifications import events
+        intents = events.detect(events.DONORS, {"donorId": "d1"}, {"applicationStatus": "approved", **before},
+                                {"applicationStatus": "approved", **moved})
+        self.assertIn(events.Kind.DONOR_APPOINTMENT_CHANGED, [i.kind for i in intents])
+
 
 if __name__ == "__main__":
     unittest.main()
